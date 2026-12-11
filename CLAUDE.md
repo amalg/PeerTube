@@ -41,6 +41,11 @@ peertube.dngr.us.
 - Measured (synthetic, PostgreSQL 14 defaults): with the covering index, 3M stat rows/year ~1.7 s (JIT off) / ~4 s (JIT
   on); 200k rows ~0.2 s; at peertube.dngr.us size (12,870 stat rows) 65-140 ms without the index. Cost is linear in the
   period's stat rows.
+- Review of the fork on 9.0 (2026-12-11), left as is: a repeated `recentViewsDays` answers 500 (express-validator
+  passes an array, and the SQL gets `make_interval(days => 5, 10)`); full-width `％`/`＿` may act as LIKE wildcards if
+  `unaccent` folds them (upstream's search does the same); `hasVideos` and the ranking skip the plugin hooks of the
+  channel video list; `GET /api/v1/video-channels` now answers 401 to an invalid token, as other endpoints with optional
+  authentication do; the ranking sums every `videoStat` row of the period on each request.
 - Follow-ups from the final review, for the feature PR: a search+ranking test that tells ranking from A-Z order; require
   `videoFilters` instead of the anonymous fallback; `.not().isArray()` on `recentViewsDays` (a repeated param gives 500);
   plugin hook params carry raw nsfw/aiUsage fields next to `videoFilters`; openapi sort enums list only some directions;
@@ -56,8 +61,11 @@ peertube.dngr.us.
     (`videoSearch` table), plus a trigram match of the name, an exact tag and the UUID. `-match` sorts by a score in
     steps of 0.1, then `publishedAt` descending.
   - `hard-split` (the fork's; peertube.dngr.us uses it) keeps a video when each word of the search appears, as a
-    substring, in its name or anywhere in its description, or when the search is an exact tag or the UUID. `-match` lists the videos with every word in
-    the name first, then the others, each group newest first (`publishedAt`).
+    substring, in its name or anywhere in its description, or when the search is an exact tag or the UUID. `-match`
+    lists the videos with every word in the name first, then the others, each group newest first (`publishedAt`). It
+    uses at most 10 different words (`buildHardSplitTerms` in `server/core/models/shared/query.ts`), because each word
+    adds LIKE conditions on the name and the whole description, which no index serves: every hard split search reads
+    all descriptions, once per word.
 - `search.extended_search.enabled` applies to playlist searches only (playlist descriptions); video searches include
   descriptions in both methods.
 - Since 9.0 (upstream 4325c9fd8), channel searches, and playlist searches with the default method, of fewer than 3

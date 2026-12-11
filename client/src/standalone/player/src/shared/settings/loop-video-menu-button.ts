@@ -1,5 +1,12 @@
 import videojs from 'video.js'
-import { VideojsMenu, VideojsMenuButton, VideojsMenuButtonOptions, VideojsMenuItem, VideojsMenuItemOptions, VideojsPlayer } from '../../types'
+import {
+  VideojsMenu,
+  VideojsMenuButton,
+  VideojsMenuButtonOptions,
+  VideojsMenuItem,
+  VideojsMenuItemOptions,
+  VideojsPlayer
+} from '../../types'
 
 const Menu = videojs.getComponent('Menu') as typeof VideojsMenu
 const MenuButton = videojs.getComponent('MenuButton') as typeof VideojsMenuButton

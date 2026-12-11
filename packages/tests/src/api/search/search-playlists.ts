@@ -255,6 +255,15 @@ describe('Test playlists search', function () {
       expect(body.total).to.equal(0)
     })
 
+    it('Should only use the first 10 different words of a hard split search', async function () {
+      // The 10 different words of the name and the description, a repeated one, then an 11th word found nowhere
+      const body = await command.searchPlaylists({
+        search: 'hard split alpha playlist ALPHA this description contains the bravo keyword charlie'
+      })
+      expect(body.total).to.equal(1)
+      expect(body.data[0].displayName).to.equal('Hard split alpha playlist')
+    })
+
     after(async function () {
       await server.config.updateExistingConfig({ newConfig: { search: { searchMethod: 'default' } } })
     })

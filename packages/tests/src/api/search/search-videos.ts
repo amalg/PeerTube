@@ -814,6 +814,25 @@ describe('Test videos search', function () {
       expect(body.data[0].name).to.equal('hard split alpha video')
     })
 
+    it('Should only use the first 10 different words of a hard split search', async function () {
+      this.timeout(60000)
+
+      await uploadAndWaitJobs({ name: 'kiwi lemon mango nectarine olive papaya quince raisin satsuma tangerine' })
+
+      // An 11th word, found nowhere, is ignored
+      {
+        const body = await command.searchVideos({ search: 'kiwi lemon mango nectarine olive papaya quince raisin satsuma tangerine ugli' })
+        expect(body.total).to.equal(1)
+        expect(body.data[0].name).to.equal('kiwi lemon mango nectarine olive papaya quince raisin satsuma tangerine')
+      }
+
+      // A repeated word counts once, so the word after the repetitions is still required
+      {
+        const body = await command.searchVideos({ search: 'kiwi KIWI '.repeat(6) + 'zabaglione' })
+        expect(body.total).to.equal(0)
+      }
+    })
+
     it('Should list videos with every word in their title first, then the others, each newest first', async function () {
       this.timeout(120000)
 

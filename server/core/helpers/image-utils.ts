@@ -1,11 +1,66 @@
+import { getSanitizeSVGOptions } from '@peertube/peertube-core-utils'
+import { HttpStatusCode } from '@peertube/peertube-models'
 import { buildUUID, getLowercaseExtension } from '@peertube/peertube-node-utils'
 import { copy, remove } from 'fs-extra/esm'
-import { readFile } from 'fs/promises'
-import sharp from 'sharp'
-import { logger } from './logger.js'
+import { readFile, writeFile } from 'fs/promises'
+import sanitizeHtml from 'sanitize-html'
+import sharp, { type Metadata, type Sharp } from 'sharp'
+import { createLogger } from './logger.js'
+
+const logger = createLogger()
+// SVG files are sanitized by processSVG()
+const IMAGE_LOADERS: { [extension: string]: string } = {
+  '.jpg': 'VipsForeignLoadJpeg',
+  '.jpeg': 'VipsForeignLoadJpeg',
+  '.png': 'VipsForeignLoadPng',
+  '.gif': 'VipsForeignLoadNsgif',
+  '.webp': 'VipsForeignLoadWebp',
+  '.avif': 'VipsForeignLoadHeif',
+  '.heic': 'VipsForeignLoadHeif',
+  '.tif': 'VipsForeignLoadTiff',
+  '.tiff': 'VipsForeignLoadTiff',
+  '.jxl': 'VipsForeignLoadJxl'
+}
+
+sharp.block({ operation: [ 'VipsForeignLoad' ] })
+sharp.unblock({ operation: [ ...new Set(Object.values(IMAGE_LOADERS)) ] })
+
+export function isDecodableImageExtension (extension: string) {
+  return !!IMAGE_LOADERS[extension.toLowerCase()]
+}
+
+export class InvalidImageError extends Error {
+  status = HttpStatusCode.BAD_REQUEST_400
+
+  constructor (message: string) {
+    super(message)
+    this.name = 'InvalidImageError'
+  }
+}
 
 export function generateImageFilename (extension = '.jpg') {
   return buildUUID() + extension
+}
+
+// ---------------------------------------------------------------------------
+
+const svgSanitizeOptions = getSanitizeSVGOptions()
+
+// Sanitize a SVG to strip potential XSS
+// It only allows a safe subset of SVG tags and attributes
+// Would be better to use dompurify, but it's very heavy in NodeJS so prefer using the already imported sanitize-html module
+export async function processSVG (options: {
+  path: string
+  destination: string
+}) {
+  const { path, destination } = options
+
+  logger.debug('Sanitizing SVG %s to %s.', path, destination)
+
+  const svg = await readFile(path, 'utf-8')
+  const sanitized = sanitizeHtml(svg, svgSanitizeOptions)
+
+  await writeFile(destination, sanitized, 'utf-8')
 }
 
 export async function processImage (options: {
@@ -22,6 +77,11 @@ export async function processImage (options: {
     throw new Error('Input path must be different from output path.')
   }
 
+  // Defensive check: SVG must always go through processSVG() to be sanitized
+  if (extension === '.svg' || getLowercaseExtension(destination) === '.svg') {
+    throw new Error('SVG images must be sanitized using processSVG(), not processImage().')
+  }
+
   logger.debug('Processing image %s to %s.', path, destination)
 
   await sharpProcessor({ path, destination, newSize, inputExt: extension, animated: extension.toLowerCase() === '.gif' })
@@ -31,8 +91,21 @@ export async function processImage (options: {
   logger.debug('Finished processing image %s to %s.', path, destination)
 }
 
+export async function processImagesOrCleanup<T> (tasks: { destination: string, process: () => Promise<T> }[]) {
+  const results = await Promise.allSettled(tasks.map(t => t.process()))
+
+  const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+  if (failed) {
+    await Promise.all(tasks.map(t => remove(t.destination)))
+
+    throw failed.reason as Error
+  }
+
+  return results.map(r => (r as PromiseFulfilledResult<T>).value)
+}
+
 export async function getImageSize (path: string) {
-  const metadata = await sharp(path).metadata()
+  const metadata = await getMetadata(sharp(path))
 
   return {
     width: metadata.width,
@@ -78,7 +151,7 @@ async function sharpProcessor (options: {
     animated
   })
 
-  const metadata = await sharpInstance.metadata()
+  const metadata = await getMetadata(sharpInstance)
 
   if (animated && metadata.pages > 200) {
     logger.info('Too much frames in animated image ' + path + ', skipping animation')
@@ -109,9 +182,17 @@ async function sharpProcessor (options: {
   }
 }
 
+async function getMetadata (sharpInstance: Sharp) {
+  try {
+    return await sharpInstance.metadata()
+  } catch (err) {
+    throw new InvalidImageError('Cannot read image: ' + err.message)
+  }
+}
+
 async function autoResize (options: {
-  sharpInstance: sharp.Sharp
-  metadata: sharp.Metadata
+  sharpInstance: Sharp
+  metadata: Metadata
   newSize: { width: number, height: number }
   destination: string
 }) {
@@ -148,7 +229,7 @@ async function autoResize (options: {
 }
 
 function skipProcessing (options: {
-  metadata: sharp.Metadata
+  metadata: Metadata
   newSize?: { width: number, height: number }
   imageBytes: number
   inputExt: string
@@ -180,7 +261,7 @@ function buildSharp (options: {
 }
 
 function writeSharp (options: {
-  sharpInstance: sharp.Sharp
+  sharpInstance: Sharp
   destination: string
 }) {
   const { sharpInstance, destination } = options

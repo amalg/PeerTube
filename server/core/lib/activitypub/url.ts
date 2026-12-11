@@ -58,7 +58,7 @@ export function getLocalVideoViewActivityPubUrl (byActor: MActorUrl, video: MVid
   return byActor.url + '/views/videos/' + video.id + '/' + viewerIdentifier
 }
 
-export function getLocalVideoViewerActivityPubUrl (stats: MLocalVideoViewer) {
+export function getLocalVideoViewerActivityPubUrl (stats: Pick<MLocalVideoViewer, 'uuid'>) {
   return WEBSERVER.URL + '/videos/local-viewer/' + stats.uuid
 }
 
@@ -162,4 +162,12 @@ export function checkUrlsSameHost (url1: string, url2: string) {
   const actorHost = new URL(url2).host
 
   return idHost?.toLowerCase() === actorHost?.toLowerCase()
+}
+
+export function isLocalUrl (url: string) {
+  try {
+    return new URL(url).host?.toLowerCase() === WEBSERVER.HOST.toLowerCase()
+  } catch {
+    return false
+  }
 }

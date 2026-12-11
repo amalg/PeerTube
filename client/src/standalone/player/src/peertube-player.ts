@@ -1,14 +1,16 @@
 import { buildVideoLink, decorateVideoLink, findAppropriateThumbnail, isDefaultLocale, pick } from '@peertube/peertube-core-utils'
-import { Thumbnail } from '@peertube/peertube-models'
+import { Thumbnail, VideoCommercialContent } from '@peertube/peertube-models'
 import { logger } from '@root-helpers/logger'
 import { PluginsManager } from '@root-helpers/plugins-manager'
 import { TranslationsManager } from '@root-helpers/translations-manager'
 import { copyToClipboard } from '@root-helpers/utils'
 import { buildVideoOrPlaylistEmbed } from '@root-helpers/video'
-import { isMobile } from '@root-helpers/web-browser'
+import { hasUserActivation, isMobile } from '@root-helpers/web-browser'
 import videojs from 'video.js'
 import { saveAverageBandwidth } from './peertube-player-local-storage'
 import './shared/bezels/bezels-plugin'
+import './shared/commercial-content/peertube-commercial-content-info-component'
+import './shared/commercial-content/peertube-commercial-content-plugin'
 import './shared/context-menu'
 import './shared/control-bar/caption-toggle-button'
 import './shared/control-bar/chapters-plugin'
@@ -30,7 +32,6 @@ import './shared/nsfw/peertube-nsfw-plugin'
 import './shared/p2p-media-loader/hls-plugin'
 import './shared/p2p-media-loader/p2p-media-loader-plugin'
 import './shared/peertube/peertube-plugin'
-import './shared/video-filter/video-flip-horizontally-plugin'
 import { ControlBarOptionsBuilder, HLSOptionsBuilder, WebVideoOptionsBuilder } from './shared/player-options-builder'
 import './shared/playlist/playlist-plugin'
 import './shared/resolutions/peertube-resolutions-plugin'
@@ -39,7 +40,6 @@ import './shared/settings/loop-video-menu-button'
 import './shared/settings/menu-focus-fixed'
 import './shared/settings/resolution-menu-button'
 import './shared/settings/resolution-menu-item'
-import './shared/video-filter/video-filter-menu-button'
 import './shared/settings/settings-dialog'
 import './shared/settings/settings-menu-button'
 import './shared/settings/settings-menu-item'
@@ -47,8 +47,11 @@ import './shared/settings/settings-panel'
 import './shared/settings/settings-panel-child'
 import './shared/stats/stats-card'
 import './shared/stats/stats-plugin'
+import './shared/top-bar/peertube-top-bar-component'
 import './shared/upnext/end-card'
 import './shared/upnext/upnext-plugin'
+import './shared/video-filter/video-filter-menu-button'
+import './shared/video-filter/video-flip-horizontally-plugin'
 import './shared/web-video/web-video-plugin'
 import {
   PeerTubePlayerConstructorOptions,
@@ -101,6 +104,7 @@ export class PeerTubePlayer {
 
   async load (loadOptions: PeerTubePlayerLoadOptions) {
     this.currentLoadOptions = loadOptions
+    this.videojsDecodeErrors = 0
 
     this.setPoster([])
 
@@ -153,15 +157,11 @@ export class PeerTubePlayer {
   }
 
   setPoster (thumbnails: Thumbnail[]) {
-    // window.innerWidth returns sometimes 0 on firefox if we load the page in background
-    // So we fallback to screen.availWidth which seems more reliable, at least on desktop
-    const getScreenWidth = () => window.innerWidth || screen.availWidth
-
     // Use HTML video element to display poster
     if (!this.player) {
       const playerEl = this.options.playerElement()
 
-      const width = playerEl.clientWidth || getScreenWidth()
+      const width = playerEl.clientWidth || this.getScreenWidth()
 
       this.options.playerElement().poster = findAppropriateThumbnail(thumbnails, width, '16:9')?.fileUrl || ''
       return
@@ -169,8 +169,7 @@ export class PeerTubePlayer {
 
     // Prefer using player poster API
     if (this.player) {
-      //
-      const width = this.player.el().clientWidth || getScreenWidth()
+      const width = this.player.el().clientWidth || this.getScreenWidth()
 
       this.player.poster(findAppropriateThumbnail(thumbnails, width, '16:9')?.fileUrl || '')
     }
@@ -221,7 +220,8 @@ export class PeerTubePlayer {
         'p2pEnabled',
         'liveOptions',
         'hls',
-        'duration'
+        'duration',
+        'videoUUID'
       ])
     })
 
@@ -295,6 +295,7 @@ export class PeerTubePlayer {
     if (this.player.usingPlugin('storyboard')) this.player.storyboard().dispose()
     if (this.player.usingPlugin('chapters')) this.player.chapters().dispose()
     if (this.player.usingPlugin('peertubeNSFW')) this.player.peertubeNSFW().dispose()
+    if (this.player.usingPlugin('peertubeCommercialContent')) this.player.peertubeCommercialContent().dispose()
 
     if (this.player.usingPlugin('peertubeDock')) this.player.peertubeDock().dispose()
 
@@ -313,7 +314,7 @@ export class PeerTubePlayer {
       videoUUID: this.currentLoadOptions.videoUUID,
       videoIsLive: this.currentLoadOptions.isLive,
       mode: this.currentLoadOptions.mode,
-      p2pEnabled: this.currentLoadOptions.p2pEnabled
+      hlsVideoFiles: this.currentLoadOptions.hls?.videoFiles
     })
 
     this.player.videoFlipHorizontallyPlugin()
@@ -356,6 +357,10 @@ export class PeerTubePlayer {
 
     if (this.currentLoadOptions.nsfwWarning) {
       this.player.peertubeNSFW(this.currentLoadOptions.nsfwWarning)
+    }
+
+    if (this.currentLoadOptions.commercialContent && this.currentLoadOptions.commercialContent !== VideoCommercialContent.NONE) {
+      this.player.peertubeCommercialContent({ commercialContent: this.currentLoadOptions.commercialContent })
     }
   }
 
@@ -410,15 +415,17 @@ export class PeerTubePlayer {
   }
 
   private getVideojsOptions (): VideojsPlayerOptions {
-    const posterWidth = this.options.playerElement().clientWidth || window.innerWidth
-
-    const poster = findAppropriateThumbnail(this.currentLoadOptions.thumbnails, posterWidth, '16:9')?.fileUrl || ''
-
     const html5 = {
       preloadTextTracks: false,
       // Prevent a bug on iOS where the text tracks added by peertube plugin are removed on play
       // See https://github.com/Chocobozzz/PeerTube/issues/6351
       nativeTextTracks: false
+    }
+
+    const getPoster = () => {
+      const posterWidth = this.options.playerElement().clientWidth || this.getScreenWidth()
+
+      return findAppropriateThumbnail(this.currentLoadOptions.thumbnails, posterWidth, '16:9')?.fileUrl || ''
     }
 
     const plugins: VideoJSPluginOptions = {
@@ -445,7 +452,7 @@ export class PeerTubePlayer {
 
         videoRatio: () => this.currentLoadOptions.videoRatio,
 
-        poster: () => poster,
+        poster: () => getPoster(),
 
         playbackRate: this.options.playbackRate,
         autoPlayerRatio: this.options.autoPlayerRatio
@@ -471,6 +478,8 @@ export class PeerTubePlayer {
       playlistLoopController: () => this.currentLoadOptions.playlistLoopController
     })
 
+    const autoplay = this.getAutoPlayValue(this.currentLoadOptions.autoplay)
+
     const videojsOptions = {
       html5,
 
@@ -483,10 +492,14 @@ export class PeerTubePlayer {
         ? this.options.muted
         : undefined, // Undefined so the player knows it has to check the local storage
 
-      autoplay: this.getAutoPlayValue(this.currentLoadOptions.autoplay),
+      autoplay,
 
-      poster,
+      poster: getPoster(),
       preload: 'none' as 'none',
+
+      // The main content flag determines whether the poster should be prioritized for fetching
+      // Fetch it the user doesn't have autoplay, or if we think autoplay will be blocked (unmuted autoplay for example)
+      mainContent: this.options.mainContent === true && (autoplay === false || (autoplay === 'play' && !hasUserActivation())),
 
       inactivityTimeout: this.options.inactivityTimeout,
       playbackRates: [ 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3 ],
@@ -607,5 +620,12 @@ export class PeerTubePlayer {
     }
 
     return { content }
+  }
+
+  // window.innerWidth returns sometimes 0 on Firefox if we load the page in background
+  // So we also test screen.availWidth which seems more reliable, at least on desktop
+  // Finally fallback to default embed width if both are 0 (can happen when the embed is hidden or collapsed)
+  private getScreenWidth () {
+    return window.innerWidth || screen.availWidth || 560
   }
 }

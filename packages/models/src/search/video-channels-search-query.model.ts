@@ -1,7 +1,7 @@
 import { SearchTargetQuery } from './search-target-query.model.js'
 import { VideosCommonQuery } from './videos-common-query.model.js'
 
-type VideoChannelsListVideoFilters = Pick<VideosCommonQuery, 'nsfw' | 'nsfwFlagsIncluded' | 'nsfwFlagsExcluded'>
+type VideoChannelsListVideoFilters = Pick<VideosCommonQuery, 'nsfw' | 'nsfwFlagsIncluded' | 'nsfwFlagsExcluded' | 'aiUsageOneOf'>
 
 // Ranking and filtering of channel lists by the videos the requester can see in each channel
 // The video filters are the ones of the channel video list

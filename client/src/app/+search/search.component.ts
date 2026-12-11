@@ -1,5 +1,5 @@
 import { NgTemplateOutlet } from '@angular/common'
-import { Component, inject, OnDestroy, OnInit } from '@angular/core'
+import { ChangeDetectionStrategy, Component, inject, OnDestroy, OnInit } from '@angular/core'
 import { ActivatedRoute, Router, RouterLink } from '@angular/router'
 import { AuthService, HooksService, MetaService, Notifier, ServerService, User, UserService } from '@app/core'
 import { immutableAssign, SimpleMemoize } from '@app/helpers'
@@ -21,11 +21,13 @@ import { NumberFormatterPipe } from '../shared/shared-main/common/number-formatt
 import { SubscribeButtonComponent } from '../shared/shared-user-subscription/subscribe-button.component'
 import { MiniatureDisplayOptions, VideoMiniatureComponent } from '../shared/shared-video-miniature/video-miniature.component'
 import { SearchFiltersComponent } from './search-filters.component'
+import { DisplayHandlePipe } from '@app/shared/shared-main/common/display-handle.pipe'
 
 @Component({
   selector: 'my-search',
   styleUrls: [ './search.component.scss' ],
   templateUrl: './search.component.html',
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     InfiniteScrollerDirective,
     NgbCollapse,
@@ -37,7 +39,8 @@ import { SearchFiltersComponent } from './search-filters.component'
     VideoMiniatureComponent,
     NumberFormatterPipe,
     AlertComponent,
-    GlobalIconComponent
+    GlobalIconComponent,
+    DisplayHandlePipe
   ]
 })
 export class SearchComponent implements OnInit, OnDestroy {
@@ -166,7 +169,7 @@ export class SearchComponent implements OnInit, OnDestroy {
           this.results = this.results.concat(result.data)
         }
 
-        this.pagination.totalItems = results.reduce((p, r) => p += r.total, 0)
+        this.pagination.totalItems = results.reduce((p, r) => p + r.total, 0)
         this.lastSearchTarget = this.advancedSearch.searchTarget
 
         this.hasMoreResults = this.results.length < this.pagination.totalItems

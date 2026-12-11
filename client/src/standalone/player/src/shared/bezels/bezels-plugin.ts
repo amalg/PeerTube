@@ -15,7 +15,11 @@ class BezelsPlugin extends Plugin {
     const component = new PauseBezel(player, options)
     player.addChild(component)
 
-    this.on('dispose', () => player.removeChild(component))
+    this.on('dispose', () => {
+      // Component.dispose() doesn't remove the component from its parent
+      player.removeChild(component)
+      component.dispose()
+    })
   }
 }
 

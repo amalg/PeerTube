@@ -1,10 +1,17 @@
 import { ffprobePromise, getAudioStream, getVideoStreamDimensionsInfo, getVideoStreamFPS } from '@peertube/peertube-ffmpeg'
 import { VideoFileStream, VideoLiveEndingPayload, VideoState } from '@peertube/peertube-models'
-import { peertubeTruncate } from '@server/helpers/core-utils.js'
+import { peertubeTruncate } from '@peertube/peertube-node-utils'
 import { CONSTRAINTS_FIELDS } from '@server/initializers/constants.js'
 import { getLocalVideoActivityPubUrl } from '@server/lib/activitypub/url.js'
-import { federateVideoIfNeeded } from '@server/lib/activitypub/videos/index.js'
-import { cleanupAndDestroyPermanentLive, cleanupTMPLiveFiles, cleanupUnsavedNormalLive } from '@server/lib/live/index.js'
+import { scheduleVideoFederation } from '@server/lib/activitypub/videos/index.js'
+import { createVideoAutomaticTagsJob } from '@server/lib/automatic-tags/automatic-tags.js'
+import {
+  cleanupAndDestroyPermanentLive,
+  cleanupTMPLiveFiles,
+  cleanupUnsavedNormalLive,
+  removeLiveDirectoriesOfDeletedVideo
+} from '@server/lib/live/index.js'
+import { withLocalCommonFile } from '@server/lib/object-storage/common-files.js'
 import {
   generateHLSMasterPlaylistFilename,
   generateHlsSha256SegmentsFilename,
@@ -17,7 +24,8 @@ import {
   regenerateLocalVideoThumbnailsFromVideoIfNeeded
 } from '@server/lib/thumbnail.js'
 import { generateHlsPlaylistResolutionFromTS } from '@server/lib/transcoding/hls-transcoding.js'
-import { createTranscriptionTaskIfNeeded } from '@server/lib/video-captions.js'
+import { createTranscriptionTaskIfNeeded } from '@server/lib/transcription/video-transcription.js'
+import { getNewHLSPlaylistStorage } from '@server/lib/video-file.js'
 import { addLocalOrRemoteStoryboardJobIfNeeded } from '@server/lib/video-jobs.js'
 import { VideoPathManager } from '@server/lib/video-path-manager.js'
 import { isVideoInPublicDirectory } from '@server/lib/video-privacy.js'
@@ -45,74 +53,92 @@ import { Job } from 'bullmq'
 import { pathExists, remove } from 'fs-extra/esm'
 import { readdir } from 'fs/promises'
 import { isAbsolute, join } from 'path'
-import { logger, loggerTagsFactory } from '../../../helpers/logger.js'
+import { createLogger } from '../../../helpers/logger.js'
 
-const lTags = loggerTagsFactory('live', 'job')
+const logger = createLogger('live', 'job')
 
 export async function processVideoLiveEnding (job: Job) {
   const payload = job.data as VideoLiveEndingPayload
+  const videoId = payload.videoUUID ?? payload.videoId
 
-  logger.info('Processing video live ending for %s.', payload.videoId, { payload, ...lTags() })
+  await logger.withContext([ videoId ], async () => {
+    logger.info('Processing video live ending for %s.', videoId, { payload })
 
-  function logError () {
-    logger.warn('Video live %d does not exist anymore. Cannot process live ending.', payload.videoId, lTags())
-  }
-
-  const video = await VideoModel.loadWithThumbnails(payload.videoId)
-  const live = await VideoLiveModel.loadByVideoId(payload.videoId)
-  const liveSession = await VideoLiveSessionModel.load(payload.liveSessionId)
-
-  if (!video || !live || !liveSession) {
-    logError()
-    return
-  }
-
-  const permanentLive = live.permanentLive
-
-  liveSession.endingProcessed = true
-  await liveSession.save()
-
-  if (liveSession.saveReplay !== true) {
-    return cleanupLiveAndFederate({ permanentLive, video, streamingPlaylistId: payload.streamingPlaylistId })
-  }
-
-  let replayDirectory = payload.replayDirectory
-
-  // Introduced in PeerTube 7.2, allow to use the appropriate base directory even if the live privacy changed
-  if (!isAbsolute(replayDirectory)) {
-    replayDirectory = join(getLiveReplayBaseDirectory(video), replayDirectory)
-  }
-
-  const inputFileMutexReleaser = await VideoPathManager.Instance.lockFiles(video.uuid)
-
-  try {
-    await video.reload()
-
-    if (await hasReplayFiles(replayDirectory) !== true) {
-      logger.info(`No replay files found for live ${video.uuid}, skipping video replay creation.`, { ...lTags(video.uuid) })
-
-      await cleanupLiveAndFederate({ permanentLive, video, streamingPlaylistId: payload.streamingPlaylistId })
-    } else if (permanentLive) {
-      await saveReplayToExternalVideo({
-        liveVideo: video,
-        liveSession,
-        publishedAt: payload.publishedAt,
-        replayDirectory
-      })
-
-      await cleanupLiveAndFederate({ permanentLive, video, streamingPlaylistId: payload.streamingPlaylistId })
-    } else {
-      await replaceLiveByReplay({
-        video,
-        liveSession,
-        live,
-        permanentLive,
-        replayDirectory
-      })
+    function logError () {
+      logger.warn('Video live %s does not exist anymore. Cannot process live ending.', videoId)
     }
-  } finally {
-    inputFileMutexReleaser()
-  }
+
+    const video = await VideoModel.loadWithThumbnails(videoId)
+    if (!video) {
+      logError()
+
+      // Deleted during the live, possibly by a secondary process before the end of the live was processed
+      if (payload.videoUUID) await removeLiveDirectoriesOfDeletedVideo(payload.videoUUID)
+
+      return
+    }
+
+    const live = await VideoLiveModel.loadByVideoId(video.id)
+    const liveSession = await VideoLiveSessionModel.load(payload.liveSessionId)
+
+    if (!live || !liveSession) {
+      logError()
+      return
+    }
+
+    const permanentLive = live.permanentLive
+
+    liveSession.endingProcessed = true
+    await liveSession.save()
+
+    if (liveSession.saveReplay !== true) {
+      return cleanupLiveAndFederate({ permanentLive, video, streamingPlaylistId: payload.streamingPlaylistId })
+    }
+
+    let replayDirectory = payload.replayDirectory
+
+    if (!replayDirectory) {
+      logger.info(`No replay directory found for live ${video.uuid}, skipping video replay creation.`)
+
+      return cleanupLiveAndFederate({ permanentLive, video, streamingPlaylistId: payload.streamingPlaylistId })
+    }
+
+    // Introduced in PeerTube 7.2, allow to use the appropriate base directory even if the live privacy changed
+    if (!isAbsolute(replayDirectory)) {
+      replayDirectory = join(getLiveReplayBaseDirectory(video), replayDirectory)
+    }
+
+    const inputFileMutexReleaser = await VideoPathManager.Instance.lockFiles(video.uuid)
+
+    try {
+      await video.reload()
+
+      if (await hasReplayFiles(replayDirectory) !== true) {
+        logger.info(`No replay files found for live ${video.uuid}, skipping video replay creation.`)
+
+        await cleanupLiveAndFederate({ permanentLive, video, streamingPlaylistId: payload.streamingPlaylistId })
+      } else if (permanentLive) {
+        await saveReplayToExternalVideo({
+          liveVideo: video,
+          liveSession,
+          publishedAt: payload.publishedAt,
+          replayDirectory
+        })
+
+        await cleanupLiveAndFederate({ permanentLive, video, streamingPlaylistId: payload.streamingPlaylistId })
+      } else {
+        await replaceLiveByReplay({
+          video,
+          liveSession,
+          live,
+          permanentLive,
+          replayDirectory
+        })
+      }
+    } finally {
+      inputFileMutexReleaser()
+    }
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -134,8 +160,7 @@ async function saveReplayToExternalVideo (options: {
     logger.warn(
       'Live video %d or its replay settings %d do not exist anymore, skipping external replay creation.',
       options.liveVideo.id,
-      liveSession.replaySettingId,
-      lTags()
+      liveSession.replaySettingId
     )
     return
   }
@@ -156,6 +181,9 @@ async function saveReplayToExternalVideo (options: {
     licence: liveVideo.licence,
     language: liveVideo.language,
     commentsPolicy: liveVideo.commentsPolicy,
+    recommendationScope: liveVideo.recommendationScope,
+    aiUsage: liveVideo.aiUsage,
+    commercialContent: liveVideo.commercialContent,
     downloadEnabled: liveVideo.downloadEnabled,
     embedPrivacyPolicy: liveVideo.embedPrivacyPolicy,
     waitTranscoding: true,
@@ -167,63 +195,64 @@ async function saveReplayToExternalVideo (options: {
     channelId: liveVideo.channelId
   }) as MVideoWithAllFiles & MVideoTag
 
-  replayVideo.Thumbnails = []
-  replayVideo.VideoFiles = []
-  replayVideo.VideoStreamingPlaylists = []
+  await logger.withContext([ replayVideo.uuid ], async () => {
+    replayVideo.Thumbnails = []
+    replayVideo.VideoFiles = []
+    replayVideo.VideoStreamingPlaylists = []
 
-  replayVideo.url = getLocalVideoActivityPubUrl(replayVideo)
+    replayVideo.url = getLocalVideoActivityPubUrl(replayVideo)
 
-  await replayVideo.save()
+    await replayVideo.save()
 
-  await setVideoTags({ video: replayVideo, tags: liveVideo.Tags.map(t => t.name) })
+    await setVideoTags({ video: replayVideo, tags: liveVideo.Tags.map(t => t.name) })
 
-  liveSession.replayVideoId = replayVideo.id
-  await liveSession.save()
+    liveSession.replayVideoId = replayVideo.id
+    await liveSession.save()
 
-  // If live is blacklisted, also blacklist the replay
-  const blacklist = await VideoBlacklistModel.loadByVideoId(liveVideo.id)
-  if (blacklist) {
-    await VideoBlacklistModel.create({
-      videoId: replayVideo.id,
-      unfederated: blacklist.unfederated,
-      reason: blacklist.reason,
-      type: blacklist.type
-    })
-  }
+    // If live is blacklisted, also blacklist the replay
+    const blacklist = await VideoBlacklistModel.loadByVideoId(liveVideo.id)
+    if (blacklist) {
+      await VideoBlacklistModel.create({
+        videoId: replayVideo.id,
+        unfederated: blacklist.unfederated,
+        reason: blacklist.reason,
+        type: blacklist.type
+      })
+    }
 
-  // Inherit player settings
-  const playerSettings = await PlayerSettingModel.loadByVideoId(liveVideo.id)
-  if (playerSettings) {
-    await PlayerSettingModel.create({
-      videoId: replayVideo.id,
-      theme: playerSettings.theme
-    })
-  }
+    // Inherit player settings
+    const playerSettings = await PlayerSettingModel.loadByVideoId(liveVideo.id)
+    if (playerSettings) {
+      await PlayerSettingModel.create({
+        videoId: replayVideo.id,
+        theme: playerSettings.theme
+      })
+    }
 
-  // Inherit video embed privacy
-  const domains = await VideoEmbedPrivacyDomainModel.list(liveVideo.id)
-  if (domains.length !== 0) {
-    await VideoEmbedPrivacyDomainModel.addDomains(domains.map(d => d.domain), replayVideo.id)
-  }
+    // Inherit video embed privacy
+    const domains = await VideoEmbedPrivacyDomainModel.list(liveVideo.id)
+    if (domains.length !== 0) {
+      await VideoEmbedPrivacyDomainModel.addDomains(domains.map(d => d.domain), replayVideo.id)
+    }
 
-  await assignReplayFilesToVideo({ video: replayVideo, replayDirectory })
+    await assignReplayFilesToVideo({ video: replayVideo, replayDirectory })
 
-  logger.info(`Removing replay directory ${replayDirectory}`, lTags(liveVideo.uuid))
-  await remove(replayDirectory)
+    logger.info(`Removing replay directory ${replayDirectory}`)
+    await remove(replayDirectory)
 
-  try {
-    await copyOrRegenerateThumbnails({ liveVideo, replayVideo })
-  } catch (err) {
-    logger.error(
-      `Cannot copy/regenerate thumbnails of ended live ${liveVideo.uuid} to external video ${replayVideo.uuid}`,
-      lTags(liveVideo.uuid, replayVideo.uuid)
-    )
-  }
+    try {
+      await copyOrRegenerateThumbnails({ liveVideo, replayVideo })
+    } catch (err) {
+      logger.error(`Cannot copy/regenerate thumbnails of ended live ${liveVideo.uuid} to external video ${replayVideo.uuid}`)
+    }
 
-  await createStoryboardJob(replayVideo)
-  await createTranscriptionTaskIfNeeded(replayVideo)
+    await createStoryboardJob(replayVideo)
+    await createTranscriptionTaskIfNeeded(replayVideo)
 
-  await moveToNextState({ video: replayVideo, isNewVideo: true })
+    createVideoAutomaticTagsJob({ video: replayVideo, moderation: 'apply', trigger: 'new-video' })
+
+    await moveToNextState({ video: replayVideo })
+  })
 }
 
 async function copyOrRegenerateThumbnails (options: {
@@ -237,17 +266,18 @@ async function copyOrRegenerateThumbnails (options: {
   const bestThumbnail = liveVideo.getBestThumbnail('16:9')
 
   if (bestThumbnail.automaticallyGenerated === false) {
-    thumbnails = await createLocalVideoThumbnailsFromImage({
-      inputPath: bestThumbnail.getFSPath(),
-      video: replayVideo,
-      automaticallyGenerated: false,
-      keepOriginal: true
-    })
+    thumbnails = await withLocalCommonFile('thumbnails', bestThumbnail, inputPath =>
+      createLocalVideoThumbnailsFromImage({
+        inputPath,
+        video: replayVideo,
+        automaticallyGenerated: false,
+        keepOriginal: true
+      }))
   } else {
-    thumbnails = await createLocalVideoThumbnailsFromVideo({
-      video: replayVideo,
-      videoFile: replayVideo.getMaxQualityFile(VideoFileStream.VIDEO) || replayVideo.getMaxQualityFile(VideoFileStream.AUDIO),
-      ffprobe: undefined
+    const videoFile = replayVideo.getMaxQualityFile(VideoFileStream.VIDEO) || replayVideo.getMaxQualityFile(VideoFileStream.AUDIO)
+
+    thumbnails = await VideoPathManager.Instance.makeAvailableVideoFile(videoFile.withVideoOrPlaylist(replayVideo), fileInput => {
+      return createLocalVideoThumbnailsFromVideo({ video: replayVideo, videoFile, fileInput, ffprobe: undefined })
     })
   }
 
@@ -270,8 +300,7 @@ async function replaceLiveByReplay (options: {
     logger.warn(
       'Live video %d or its replay settings %d do not exist anymore, skipping live-to-replay replacement.',
       liveVideo.id,
-      liveSession.replaySettingId,
-      lTags()
+      liveSession.replaySettingId
     )
     return
   }
@@ -279,7 +308,7 @@ async function replaceLiveByReplay (options: {
   const hlsPlaylist = videoWithFiles.getHLSPlaylist()
   const replayInAnotherDirectory = isVideoInPublicDirectory(liveVideo.privacy) !== isVideoInPublicDirectory(replaySettings.privacy)
 
-  logger.info(`Replacing live ${liveVideo.uuid} by replay ${replayDirectory}.`, { replayInAnotherDirectory, ...lTags(liveVideo.uuid) })
+  logger.info(`Replacing live ${liveVideo.uuid} by replay ${replayDirectory}.`, { replayInAnotherDirectory })
 
   await cleanupTMPLiveFiles(videoWithFiles, hlsPlaylist)
 
@@ -301,6 +330,7 @@ async function replaceLiveByReplay (options: {
   hlsPlaylist.VideoFiles = []
   hlsPlaylist.playlistFilename = generateHLSMasterPlaylistFilename()
   hlsPlaylist.segmentsSha256Filename = generateHlsSha256SegmentsFilename()
+  hlsPlaylist.storage = getNewHLSPlaylistStorage()
   await hlsPlaylist.save()
 
   await assignReplayFilesToVideo({ video: videoWithFiles, replayDirectory })
@@ -320,16 +350,25 @@ async function replaceLiveByReplay (options: {
 
   // Regenerate the thumbnail & preview?
   try {
-    await regenerateLocalVideoThumbnailsFromVideoIfNeeded(videoWithFiles, undefined)
+    // Don't fetch the replay file from the video storage if we keep the existing thumbnails
+    if (videoWithFiles.Thumbnails.every(t => t.automaticallyGenerated !== false)) {
+      const videoFile = videoWithFiles.getMaxQualityFile(VideoFileStream.VIDEO) || videoWithFiles.getMaxQualityFile(VideoFileStream.AUDIO)
+
+      await VideoPathManager.Instance.makeAvailableVideoFile(videoFile.withVideoOrPlaylist(videoWithFiles), videoFileInput => {
+        return regenerateLocalVideoThumbnailsFromVideoIfNeeded(videoWithFiles, undefined, videoFileInput)
+      })
+    }
   } catch (err) {
-    logger.error(`Cannot regenerate thumbnails of ended live ${videoWithFiles.uuid}`, lTags(liveVideo.uuid))
+    logger.error(`Cannot regenerate thumbnails of ended live ${videoWithFiles.uuid}`)
   }
 
   // We consider this is a new video
-  await moveToNextState({ video: videoWithFiles, isNewVideo: true })
+  await moveToNextState({ video: videoWithFiles })
 
   await createStoryboardJob(videoWithFiles)
   await createTranscriptionTaskIfNeeded(videoWithFiles)
+
+  createVideoAutomaticTagsJob({ video: videoWithFiles, moderation: 'apply', trigger: 'new-file' })
 }
 
 async function assignReplayFilesToVideo (options: {
@@ -340,7 +379,7 @@ async function assignReplayFilesToVideo (options: {
 
   const concatenatedTsFiles = await readdir(replayDirectory)
 
-  logger.info(`Assigning replays ${replayDirectory} to video ${video.uuid}.`, { concatenatedTsFiles, ...lTags(video.uuid) })
+  logger.info(`Assigning replays ${replayDirectory} to video ${video.uuid}.`, { concatenatedTsFiles })
 
   for (const concatenatedTsFile of concatenatedTsFiles) {
     // Generating hls playlist can be long, reload the video in this case
@@ -389,8 +428,11 @@ async function cleanupLiveAndFederate (options: {
   }
 
   try {
-    const fullVideo = await VideoModel.loadFull(video.id)
-    return federateVideoIfNeeded(fullVideo, false, undefined)
+    // Reload the video: the cleanup may have changed its state
+    const refreshedVideo = await VideoModel.load(video.id)
+    if (!refreshedVideo) return
+
+    scheduleVideoFederation({ video: refreshedVideo })
   } catch (err) {
     logger.warn('Cannot federate live after cleanup', { videoId: video.id, err })
   }

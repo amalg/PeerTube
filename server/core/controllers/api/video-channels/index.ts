@@ -12,22 +12,30 @@ import { CONFIG } from '@server/initializers/config.js'
 import { scheduleActorRefreshIfNeeded } from '@server/lib/activitypub/actors/refresh.js'
 import { Hooks } from '@server/lib/plugins/hooks.js'
 import { reorderPlaylistOrElementsPosition, sendPlaylistPositionUpdateOfChannel } from '@server/lib/video-playlist.js'
+import { allowReplicaReadsToController } from '@server/middlewares/replica-reads.js'
 import { ActorFollowModel } from '@server/models/actor/actor-follow.js'
 import { getServerActor } from '@server/models/application/application.js'
 import { VideoChannelActivityModel } from '@server/models/video/video-channel-activity.js'
 import { MChannelBannerAccountDefault } from '@server/types/models/index.js'
 import express from 'express'
-import { auditLoggerFactory, getAuditIdFromRes, VideoChannelAuditView } from '../../../helpers/audit-logger.js'
-import { resetSequelizeInstance } from '../../../helpers/database-utils.js'
 import {
+  auditLog,
+  buildChannelAuditEntity,
+  buildChannelAuditSummary,
+  buildChannelPlaylistsOrderAuditEntity,
+  buildChannelVideosImportAuditEntity,
+  getAuditActorFromRes
+} from '../../../lib/audit-log/index.js'
+import { resetSequelizeInstance, runTransaction } from '../../../helpers/database-utils.js'
+import {
+  buildAIUsageFilters,
   buildNSFWFilters,
   buildVideoChannelsListFilters,
   getCountVideos,
   isUserAbleToSearchRemoteURI
 } from '../../../helpers/express-utils.js'
-import { logger } from '../../../helpers/logger.js'
+import { createLogger } from '../../../helpers/logger.js'
 import { getFormattedObjects } from '../../../helpers/utils.js'
-import { sequelizeTypescript } from '../../../initializers/database.js'
 import { sendUpdateActor } from '../../../lib/activitypub/send/index.js'
 import { JobQueue } from '../../../lib/job-queue/index.js'
 import { createLocalVideoChannelWithoutKeys, federateAllVideosOfChannel } from '../../../lib/video-channel.js'
@@ -69,7 +77,7 @@ import { ownershipChannelRouter } from './ownership.js'
 import { channelCollaborators } from './video-channel-collaborators.js'
 import { videoChannelLogosRouter } from './video-channel-logos.js'
 
-const auditLogger = auditLoggerFactory('channels')
+const logger = createLogger()
 
 const videoChannelRouter = express.Router()
 
@@ -78,15 +86,12 @@ videoChannelRouter.use(channelCollaborators)
 videoChannelRouter.use(videoChannelLogosRouter)
 videoChannelRouter.use(ownershipChannelRouter)
 
-videoChannelRouter.get(
-  '/',
-  paginationValidator,
-  videoChannelsListSortValidator,
-  setDefaultSort,
-  setDefaultPagination,
-  optionalAuthenticate,
-  videoChannelsListValidator,
-  asyncMiddleware(listVideoChannels)
+videoChannelRouter.delete(
+  '/:handle',
+  authenticate,
+  asyncMiddleware(videoChannelsHandleValidatorFactory({ checkIsLocal: true, checkCanManage: true, checkIsOwner: true })),
+  asyncMiddleware(videoChannelsRemoveValidator),
+  asyncRetryTransactionMiddleware(removeVideoChannel)
 )
 
 videoChannelRouter.post(
@@ -104,54 +109,12 @@ videoChannelRouter.put(
   asyncRetryTransactionMiddleware(updateVideoChannel)
 )
 
-videoChannelRouter.delete(
-  '/:handle',
-  authenticate,
-  asyncMiddleware(videoChannelsHandleValidatorFactory({ checkIsLocal: true, checkCanManage: true, checkIsOwner: true })),
-  asyncMiddleware(videoChannelsRemoveValidator),
-  asyncRetryTransactionMiddleware(removeVideoChannel)
-)
-
-videoChannelRouter.get(
-  '/:handle',
-  asyncMiddleware(videoChannelsHandleValidatorFactory({ checkIsLocal: false, checkCanManage: false, checkIsOwner: false })),
-  asyncMiddleware(getVideoChannel)
-)
-
-// ---------------------------------------------------------------------------
-
-videoChannelRouter.get(
-  '/:handle/video-playlists',
-  optionalAuthenticate,
-  asyncMiddleware(videoChannelsHandleValidatorFactory({ checkIsLocal: false, checkCanManage: false, checkIsOwner: false })),
-  paginationValidator,
-  videoPlaylistsSortValidator,
-  setDefaultSort,
-  setDefaultPagination,
-  commonVideoPlaylistFiltersValidator,
-  asyncMiddleware(listVideoChannelPlaylists)
-)
-
 videoChannelRouter.post(
   '/:handle/video-playlists/reorder',
   authenticate,
   asyncMiddleware(videoChannelsHandleValidatorFactory({ checkIsLocal: true, checkCanManage: true, checkIsOwner: false })),
   asyncMiddleware(videoPlaylistsReorderInChannelValidator),
   asyncRetryTransactionMiddleware(reorderPlaylistsInChannel)
-)
-
-// ---------------------------------------------------------------------------
-
-videoChannelRouter.get(
-  '/:handle/videos',
-  asyncMiddleware(videoChannelsHandleValidatorFactory({ checkIsLocal: false, checkCanManage: false, checkIsOwner: false })),
-  paginationValidator,
-  videosSortValidator,
-  setDefaultVideosSort,
-  setDefaultPagination,
-  optionalAuthenticate,
-  commonVideosFiltersValidatorFactory(),
-  asyncMiddleware(listVideoChannelVideos)
 )
 
 videoChannelRouter.get(
@@ -184,11 +147,54 @@ videoChannelRouter.post(
   asyncMiddleware(importVideosInChannel)
 )
 
+videoChannelRouter.get(
+  '/',
+  paginationValidator,
+  videoChannelsListSortValidator,
+  setDefaultSort,
+  setDefaultPagination,
+  optionalAuthenticate,
+  videoChannelsListValidator,
+  asyncMiddleware(allowReplicaReadsToController(listVideoChannels))
+)
+
+videoChannelRouter.get(
+  '/:handle',
+  asyncMiddleware(videoChannelsHandleValidatorFactory({ checkIsLocal: false, checkCanManage: false, checkIsOwner: false })),
+  asyncMiddleware(getVideoChannel)
+)
+
+videoChannelRouter.get(
+  '/:handle/video-playlists',
+  optionalAuthenticate,
+  asyncMiddleware(videoChannelsHandleValidatorFactory({ checkIsLocal: false, checkCanManage: false, checkIsOwner: false })),
+  paginationValidator,
+  videoPlaylistsSortValidator,
+  setDefaultSort,
+  setDefaultPagination,
+  commonVideoPlaylistFiltersValidator,
+  asyncMiddleware(allowReplicaReadsToController(listVideoChannelPlaylists))
+)
+
+videoChannelRouter.get(
+  '/:handle/videos',
+  asyncMiddleware(videoChannelsHandleValidatorFactory({ checkIsLocal: false, checkCanManage: false, checkIsOwner: false })),
+  paginationValidator,
+  videosSortValidator,
+  setDefaultVideosSort,
+  setDefaultPagination,
+  optionalAuthenticate,
+  commonVideosFiltersValidatorFactory(),
+  asyncMiddleware(allowReplicaReadsToController(listVideoChannelVideos))
+)
+
 // ---------------------------------------------------------------------------
 
 export {
   videoChannelRouter
 }
+
+// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 
@@ -216,7 +222,7 @@ async function listVideoChannels (req: express.Request, res: express.Response) {
 async function createVideoChannel (req: express.Request, res: express.Response) {
   const videoChannelInfo: VideoChannelCreate = req.body
 
-  const videoChannelCreated = await sequelizeTypescript.transaction(async t => {
+  const videoChannelCreated = await runTransaction(async t => {
     const account = await AccountModel.load(res.locals.oauth.token.User.Account.id, t)
 
     return createLocalVideoChannelWithoutKeys(videoChannelInfo, account, t)
@@ -227,7 +233,7 @@ async function createVideoChannel (req: express.Request, res: express.Response) 
     payload: { actorId: videoChannelCreated.Actor.id }
   })
 
-  auditLogger.create(getAuditIdFromRes(res), new VideoChannelAuditView(videoChannelCreated.toFormattedJSON()))
+  auditLog.create(getAuditActorFromRes(res), () => buildChannelAuditEntity(videoChannelCreated.toFormattedJSON()))
   logger.info('Video channel %s created.', videoChannelCreated.Actor.url)
 
   Hooks.runAction('action:api.video-channel.created', { videoChannel: videoChannelCreated, req, res })
@@ -241,20 +247,21 @@ async function createVideoChannel (req: express.Request, res: express.Response) 
 
 async function updateVideoChannel (req: express.Request, res: express.Response) {
   const videoChannelInstance = res.locals.videoChannel
-  const oldVideoChannelAuditKeys = new VideoChannelAuditView(videoChannelInstance.toFormattedJSON())
-  const videoChannelInfoToUpdate = req.body as VideoChannelUpdate
+  const oldChannelAuditEntity = auditLog.snapshot(() => buildChannelAuditEntity(videoChannelInstance.toFormattedJSON()))
+  const body = req.body as VideoChannelUpdate
   let doBulkVideoUpdate = false
 
   try {
-    await sequelizeTypescript.transaction(async t => {
-      if (videoChannelInfoToUpdate.displayName !== undefined) videoChannelInstance.name = videoChannelInfoToUpdate.displayName
-      if (videoChannelInfoToUpdate.description !== undefined) videoChannelInstance.description = videoChannelInfoToUpdate.description
+    await runTransaction(async t => {
+      if (body.displayName !== undefined) videoChannelInstance.name = body.displayName
+      if (body.description !== undefined) videoChannelInstance.description = body.description
+      if (body.publicEmail !== undefined) videoChannelInstance.publicEmail = body.publicEmail
 
-      if (videoChannelInfoToUpdate.support !== undefined) {
+      if (body.support !== undefined) {
         const oldSupportField = videoChannelInstance.support
-        videoChannelInstance.support = videoChannelInfoToUpdate.support
+        videoChannelInstance.support = body.support
 
-        if (videoChannelInfoToUpdate.bulkVideosSupportUpdate === true && oldSupportField !== videoChannelInfoToUpdate.support) {
+        if (body.bulkVideosSupportUpdate === true && oldSupportField !== body.support) {
           doBulkVideoUpdate = true
           await VideoModel.bulkUpdateSupportField(videoChannelInstance, t)
         }
@@ -263,10 +270,11 @@ async function updateVideoChannel (req: express.Request, res: express.Response) 
       const videoChannelInstanceUpdated = await videoChannelInstance.save({ transaction: t }) as MChannelBannerAccountDefault
       await sendUpdateActor(videoChannelInstanceUpdated, t)
 
-      auditLogger.update(
-        getAuditIdFromRes(res),
-        new VideoChannelAuditView(videoChannelInstanceUpdated.toFormattedJSON()),
-        oldVideoChannelAuditKeys
+      auditLog.update(
+        getAuditActorFromRes(res),
+        () => buildChannelAuditEntity(videoChannelInstanceUpdated.toFormattedJSON()),
+        oldChannelAuditEntity,
+        { transaction: t }
       )
 
       await VideoChannelActivityModel.addChannelActivity({
@@ -301,14 +309,14 @@ async function updateVideoChannel (req: express.Request, res: express.Response) 
 async function removeVideoChannel (req: express.Request, res: express.Response) {
   const videoChannelInstance = res.locals.videoChannel
 
-  await sequelizeTypescript.transaction(async t => {
+  await runTransaction(async t => {
     await VideoPlaylistModel.resetPlaylistsOfChannel(videoChannelInstance.id, t)
 
     await videoChannelInstance.destroy({ transaction: t })
 
     Hooks.runAction('action:api.video-channel.deleted', { videoChannel: videoChannelInstance, req, res })
 
-    auditLogger.delete(getAuditIdFromRes(res), new VideoChannelAuditView(videoChannelInstance.toFormattedJSON()))
+    auditLog.delete(getAuditActorFromRes(res), () => buildChannelAuditEntity(videoChannelInstance.toFormattedJSON()), { transaction: t })
     logger.info('Video channel %s deleted.', videoChannelInstance.Actor.url)
   })
 
@@ -367,7 +375,7 @@ async function reorderPlaylistsInChannel (req: express.Request, res: express.Res
     return res.status(HttpStatusCode.NO_CONTENT_204).end()
   }
 
-  await sequelizeTypescript.transaction(async t => {
+  await runTransaction(async t => {
     await reorderPlaylistOrElementsPosition({
       model: VideoPlaylistModel,
       instance: videoChannel,
@@ -381,6 +389,16 @@ async function reorderPlaylistsInChannel (req: express.Request, res: express.Res
     await videoChannel.save({ transaction: t })
 
     await sendUpdateActor(videoChannel, t)
+
+    auditLog.update(
+      getAuditActorFromRes(res),
+      () =>
+        buildChannelPlaylistsOrderAuditEntity({ channel: buildChannelAuditSummary(videoChannel), position: insertAfter, reorderLength }),
+      auditLog.snapshot(() =>
+        buildChannelPlaylistsOrderAuditEntity({ channel: buildChannelAuditSummary(videoChannel), position: start, reorderLength })
+      ),
+      { transaction: t }
+    )
     await sendPlaylistPositionUpdateOfChannel(videoChannel.id, t)
   })
 
@@ -413,6 +431,7 @@ async function listVideoChannelVideos (req: express.Request, res: express.Respon
   const apiOptions = await Hooks.wrapObject({
     ...query,
     ...buildNSFWFilters({ req, res }),
+    ...buildAIUsageFilters({ req, res }),
 
     displayOnlyForFollower,
     videoChannelId: videoChannelInstance.id,
@@ -471,6 +490,16 @@ async function importVideosInChannel (req: express.Request, res: express.Respons
       partOfChannelSyncId: res.locals.videoChannelSync?.id
     }
   })
+
+  auditLog.create(
+    getAuditActorFromRes(res),
+    () =>
+      buildChannelVideosImportAuditEntity({
+        channel: buildChannelAuditSummary(res.locals.videoChannel),
+        externalChannelUrl,
+        videoChannelSyncId: res.locals.videoChannelSync?.id ?? null
+      })
+  )
 
   logger.info('Video import job for channel "%s" with url "%s" created.', res.locals.videoChannel.name, externalChannelUrl)
 

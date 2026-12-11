@@ -1,13 +1,24 @@
-import { ActorImageType, VideoChannelCollaboratorState } from '@peertube/peertube-models'
+import { buildLikeSearch, canUseLikeSearch, truncateSearch } from '@server/models/shared/query.js'
+import {
+  ActorImageType,
+  VIDEO_CHANNEL_STATS_DAYS_ALL_TIME,
+  VIDEO_CHANNEL_STATS_MONTH_GROUP_THRESHOLD_DAYS,
+  VIDEO_CHANNEL_STATS_WEEK_GROUP_THRESHOLD_DAYS,
+  VideoChannelCollaboratorState
+} from '@peertube/peertube-models'
 import { CONFIG } from '@server/initializers/config.js'
 import { VIDEO_CHANNEL_RECENT_VIEWS, WEBSERVER } from '@server/initializers/constants.js'
 import { AbstractListQuery, AbstractListQueryOptions } from '@server/models/shared/abstract-list-query.js'
-import { buildServerIdsFollowedBy, buildSortDirectionAndField } from '@server/models/shared/index.js'
+import { buildBlockedAccountSQL } from '@server/models/shared/sql/common-helpers.js'
+import { buildServerIdsFollowedBy, buildSortDirectionAndField, getChannelSort } from '@server/models/shared/index.js'
 import { OrderItem, Sequelize } from 'sequelize'
 import { BuildVideosListQueryOptions, VideosIdListQueryBuilder } from '../video/videos-id-list-query-builder.js'
 import { VideoChannelTableAttributes } from './video-channel-table-attributes.js'
 
 export interface ListVideoChannelsOptions extends AbstractListQueryOptions {
+  // Exclude accounts muted by these accounts (and accounts of servers they muted)
+  blockerAccountIds?: number[]
+
   actorId?: number
   search?: string
   host?: string
@@ -32,7 +43,7 @@ export interface ListVideoChannelsOptions extends AbstractListQueryOptions {
   // Videos counted by the "recentViews" sort and the hasVideos filter: the ones a channel video list displays to the requester
   videoFilters?: Pick<
     BuildVideosListQueryOptions,
-    'user' | 'nsfw' | 'nsfwFlagsIncluded' | 'nsfwFlagsExcluded' | 'displayOnlyForFollower' | 'serverAccountIdForBlock'
+    'user' | 'nsfw' | 'nsfwFlagsIncluded' | 'nsfwFlagsExcluded' | 'aiUsageOneOf' | 'displayOnlyForFollower' | 'serverAccountIdForBlock'
   >
 }
 
@@ -45,6 +56,7 @@ export class VideoChannelListQueryBuilder extends AbstractListQuery {
   private builtAccountAvatarJoin = false
   private builtChannelAvatarJoin = false
   private builtChannelBannerJoin = false
+  private builtChannelStatsJoin = false
   private builtVisibleVideoCTE = false
 
   constructor (
@@ -123,24 +135,41 @@ export class VideoChannelListQueryBuilder extends AbstractListQuery {
     }
 
     if (this.options.search) {
-      this.buildAccountJoin()
-
-      const escapedSearch = this.sequelize.escape(this.options.search)
-      const escapedLikeSearch = this.sequelize.escape('%' + this.options.search + '%')
+      const search = truncateSearch(this.options.search)
+      const escapedSearch = this.sequelize.escape(search)
 
       this.subQueryAttributes.push(
         `word_similarity(lower(immutable_unaccent(${escapedSearch})), lower(immutable_unaccent("VideoChannelModel"."name"))) as similarity`
       )
 
-      where.push(
-        `(` +
-          `lower(immutable_unaccent(${escapedSearch})) <% lower(immutable_unaccent("VideoChannelModel"."name")) OR ` +
-          `lower(immutable_unaccent("VideoChannelModel"."name")) LIKE lower(immutable_unaccent(${escapedLikeSearch})) OR ` +
-          `lower(immutable_unaccent("Account"."name")) LIKE lower(immutable_unaccent(${escapedLikeSearch}))` +
-          `)`
-      )
+      const channelMatch = `lower(immutable_unaccent(${escapedSearch})) <% lower(immutable_unaccent("videoChannel"."name"))`
+
+      if (canUseLikeSearch(search)) {
+        const escapedLikeSearch = this.sequelize.escape(buildLikeSearch(search))
+
+        // Use a UNION instead of an OR across the channel and account tables,
+        // so each branch can use the trigram index of its table
+        where.push(
+          `"VideoChannelModel"."id" IN (` +
+            `SELECT "videoChannel"."id" FROM "videoChannel" ` +
+            `WHERE ${channelMatch} ` +
+            `OR lower(immutable_unaccent("videoChannel"."name")) LIKE lower(immutable_unaccent(${escapedLikeSearch})) ` +
+            `UNION ` +
+            `SELECT "videoChannel"."id" FROM "videoChannel" ` +
+            `INNER JOIN "account" ON "account"."id" = "videoChannel"."accountId" ` +
+            `WHERE lower(immutable_unaccent("account"."name")) LIKE lower(immutable_unaccent(${escapedLikeSearch}))` +
+            `)`
+        )
+      } else {
+        where.push(`"VideoChannelModel"."id" IN (SELECT "videoChannel"."id" FROM "videoChannel" WHERE ${channelMatch})`)
+      }
     } else {
       this.subQueryAttributes.push('0 as similarity')
+    }
+
+    // Accounts muted by the platform or by the user, and accounts of muted servers
+    if (this.options.blockerAccountIds && this.options.blockerAccountIds.length !== 0) {
+      where.push(`"VideoChannelModel"."accountId" NOT IN (${buildBlockedAccountSQL(this.options.blockerAccountIds)})`)
     }
 
     if (this.options.hasVideos === true) {
@@ -263,12 +292,89 @@ export class VideoChannelListQueryBuilder extends AbstractListQuery {
     this.builtChannelBannerJoin = true
   }
 
+  private buildChannelStatsJoin () {
+    if (this.builtChannelStatsJoin) return
+
+    // On a bounded range, every channel of the page shares the same x axis and the same bucket size and can be compared to the others
+    // "All time" has no boundary: it starts at the first recorded stat of the channel (a young channel keeps a fine bucket size)
+    const seriesCTE = this.options.statsDaysPrior === VIDEO_CHANNEL_STATS_DAYS_ALL_TIME
+      // dprint-ignore
+      ? 'series AS ( ' +
+          'SELECT COALESCE(date_trunc(\'day\', MIN("videoStat"."startDate")), date_trunc(\'day\', now())) AS start_date ' +
+          'FROM "videoStat" INNER JOIN "video" ON "videoStat"."videoId" = "video"."id" ' +
+          'WHERE "video"."channelId" = "VideoChannelModel"."id"' +
+        ')'
+      : 'series AS ( ' +
+        `SELECT date_trunc('day', now()) - make_interval(days => :statsDaysPrior) AS start_date` +
+        ')'
+
+    if (this.options.statsDaysPrior !== VIDEO_CHANNEL_STATS_DAYS_ALL_TIME) {
+      this.replacements.statsDaysPrior = this.options.statsDaysPrior
+    }
+
+    this.replacements.statsMonthGroupThresholdDays = VIDEO_CHANNEL_STATS_MONTH_GROUP_THRESHOLD_DAYS
+    this.replacements.statsWeekGroupThresholdDays = VIDEO_CHANNEL_STATS_WEEK_GROUP_THRESHOLD_DAYS
+
+    // Computed once per channel row (instead of once per selected attribute) and shared by
+    // viewsPerDay/viewsGroupInterval below via the CTEs
+    this.join +=
+      // dprint-ignore
+      'LEFT JOIN LATERAL ( ' +
+        `WITH ${seriesCTE}, ` +
+        'series_group AS ( ' +
+          // Keep in sync with getVideoChannelStatsGroupInterval, which mirrors this for the client fallback
+          'SELECT start_date, ' +
+            'CASE ' +
+              'WHEN EXTRACT(EPOCH FROM (date_trunc(\'day\', now()) - start_date)) / 86400.0 > :statsMonthGroupThresholdDays THEN \'month\' ' +
+              'WHEN EXTRACT(EPOCH FROM (date_trunc(\'day\', now()) - start_date)) / 86400.0 >= :statsWeekGroupThresholdDays THEN \'week\' ' +
+              'ELSE \'day\' ' +
+            'END AS grp ' +
+          'FROM series' +
+        '), periods AS ( ' +
+          'SELECT gs.day AS day, series_group.grp AS grp, series_group.start_date AS start_date ' +
+          'FROM series_group, ' +
+          'LATERAL generate_series( ' +
+            'date_trunc(series_group.grp, series_group.start_date), ' +
+            'date_trunc(series_group.grp, now()), ' +
+            'CASE series_group.grp ' +
+              'WHEN \'day\' THEN interval \'1 day\' ' +
+              'WHEN \'week\' THEN interval \'1 week\' ' +
+              'ELSE interval \'1 month\' ' +
+            'END' +
+          ') AS gs(day) ' +
+        ') ' +
+        'SELECT ' +
+          '(' +
+            `SELECT string_agg(concat_ws('|', t.day, t.views), ',') ` +
+            'FROM ( ' +
+              'SELECT periods.day AS day, COALESCE(SUM("videoStat".views), 0) AS views ' +
+              'FROM periods ' +
+              'LEFT JOIN (' +
+                '"videoStat" INNER JOIN "video" ON "videoStat"."videoId" = "video"."id" ' +
+                'AND "video"."channelId" = "VideoChannelModel"."id"' +
+              ') ON date_trunc(periods.grp, "videoStat"."startDate") = periods.day ' +
+                // The first (week/month) bucket floor can precede the range start, so without this
+                // the first bar would also count views that happened before the requested range
+                'AND "videoStat"."startDate" >= periods.start_date ' +
+              'GROUP BY day ORDER BY day ' +
+            ') t' +
+          ') AS "viewsPerDay", ' +
+          '(SELECT grp FROM series_group) AS "viewsGroupInterval"' +
+      ') AS "ChannelStats" ON TRUE '
+
+    this.builtChannelStatsJoin = true
+  }
+
   // ---------------------------------------------------------------------------
 
   protected buildQueryJoin () {
     this.buildChannelAvatarsJoin()
     this.buildAccountAvatarsJoin()
     this.buildChannelBannersJoin()
+
+    if (this.options.statsDaysPrior !== undefined) {
+      this.buildChannelStatsJoin()
+    }
   }
 
   protected buildQueryAttributes () {
@@ -280,34 +386,15 @@ export class VideoChannelListQueryBuilder extends AbstractListQuery {
       this.tableAttributes.getChannelBannerAttributes()
     ]
 
-    if (this.options.statsDaysPrior) {
+    if (this.options.statsDaysPrior !== undefined) {
       this.attributes.push(
-        `(SELECT COUNT(*) FROM "video" WHERE "channelId" = "VideoChannelModel"."id") AS "videosCount"`
-      )
-
-      this.attributes.push(
-        // dprint-ignore
+        `(SELECT COUNT(*) FROM "video" WHERE "channelId" = "VideoChannelModel"."id") AS "videosCount"`,
+        '"ChannelStats"."viewsPerDay" AS "viewsPerDay"',
+        '"ChannelStats"."viewsGroupInterval" AS "viewsGroupInterval"',
+        // Lifetime views: unlike viewsPerDay it is not bound to statsDaysPrior, and it uses the video
+        // view counter so it also includes federated views and views older than the "videoStat" retention
         '(' +
-          `SELECT string_agg(concat_ws('|', t.day, t.views), ',') ` +
-          'FROM ( ' +
-            'WITH days AS ( ' +
-              `SELECT generate_series(date_trunc('day', now()) - '${this.options.statsDaysPrior} day'::interval, ` +
-                     `date_trunc('day', now()), '1 day'::interval) AS day ` +
-            ') ' +
-            'SELECT days.day AS day, COALESCE(SUM("videoStat".views), 0) AS views ' +
-            'FROM days ' +
-            'LEFT JOIN (' +
-              '"videoStat" INNER JOIN "video" ON "videoStat"."videoId" = "video"."id" ' +
-              'AND "video"."channelId" = "VideoChannelModel"."id"' +
-            `) ON date_trunc('day', "videoStat"."startDate") = date_trunc('day', days.day) ` +
-            'GROUP BY day ORDER BY day ' +
-          ') t' +
-        ') AS "viewsPerDay"'
-      )
-
-      this.attributes.push(
-        '(' +
-          'SELECT COALESCE(SUM("video".views), 0) AS totalViews ' +
+          'SELECT COALESCE(SUM("video".views), 0) ' +
           'FROM "video" ' +
           'WHERE "video"."channelId" = "VideoChannelModel"."id"' +
           ') AS "totalViews"'
@@ -368,12 +455,9 @@ export class VideoChannelListQueryBuilder extends AbstractListQuery {
   protected getSort (sort: string): OrderItem[] {
     const { direction, field } = buildSortDirectionAndField(sort)
 
-    // The channel display name is stored in the "name" column
-    if (field === 'displayName') return [ [ 'name', direction ], [ 'id', 'ASC' ] ]
-
     // Channels with the same views keep a stable order across pages
     if (field === 'recentViews') return [ [ 'recentViews', direction ], [ 'name', 'ASC' ], [ 'id', 'ASC' ] ]
 
-    return super.getSort(sort)
+    return getChannelSort(sort)
   }
 }

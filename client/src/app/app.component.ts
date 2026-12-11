@@ -1,5 +1,5 @@
 import { getLocaleDirection, NgClass, PlatformLocation } from '@angular/common'
-import { AfterViewInit, Component, DOCUMENT, inject, LOCALE_ID, OnDestroy, OnInit, viewChild } from '@angular/core'
+import { AfterViewInit, Component, DOCUMENT, inject, LOCALE_ID, OnDestroy, OnInit, viewChild, ChangeDetectionStrategy } from '@angular/core'
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser'
 import { Event, GuardsCheckStart, NavigationStart, RouteConfigLoadEnd, RouteConfigLoadStart, Router, RouterOutlet } from '@angular/router'
 import {
@@ -30,7 +30,6 @@ import { logger } from '@root-helpers/logger'
 import { peertubeLocalStorage } from '@root-helpers/peertube-web-storage'
 import { SharedModule } from 'primeng/api'
 import { ToastModule } from 'primeng/toast'
-import { forkJoin } from 'rxjs'
 import { filter, first, map } from 'rxjs/operators'
 import { MenuService } from './core/menu/menu.service'
 import { HeaderComponent } from './header/header.component'
@@ -39,13 +38,13 @@ import { HotkeysCheatSheetComponent } from './hotkeys/hotkeys-cheat-sheet.compon
 import { MenuComponent } from './menu/menu.component'
 import { ConfirmComponent } from './modal/confirm.component'
 import { GlobalIconComponent, GlobalIconName } from './shared/shared-icons/global-icon.component'
-import { InstanceService } from './shared/shared-main/instance/instance.service'
 import { PeertubeModalService } from './shared/shared-main/peertube-modal/peertube-modal.service'
 
 @Component({
   selector: 'my-app',
   templateUrl: './app.component.html',
   styleUrls: [ './app.component.scss' ],
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
     HotkeysCheatSheetComponent,
     NgClass,
@@ -71,7 +70,6 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
   private serverService = inject(ServerService)
   private peertubeRouter = inject(PeerTubeRouterService)
   private pluginService = inject(PluginService)
-  private instanceService = inject(InstanceService)
   private domSanitizer = inject(DomSanitizer)
   private screenService = inject(ScreenService)
   private hotkeysService = inject(HotkeysService)
@@ -99,6 +97,7 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
   customCSS: SafeHtml
   broadcastMessage: { message: string, dismissable: boolean, class: string } | null = null
   hotkeysModalOpened = false
+  toastPosition: 'bottom-right' | 'bottom-left' = 'bottom-right'
 
   private serverConfig: HTMLServerConfig
   private userLoaded = false
@@ -166,6 +165,10 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
 
       adminWelcomeModal.show({ showWelcome })
     })
+
+    if (getLocaleDirection(this.localeId) === 'rtl') {
+      this.toastPosition = 'bottom-left'
+    }
   }
 
   ngAfterViewInit () {
@@ -264,7 +267,7 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
 
     if (messageConfig.enabled) {
       // Already dismissed this message?
-      if (messageConfig.dismissable && localStorage.getItem(AppComponent.LS_BROADCAST_MESSAGE) === messageConfig.message) {
+      if (messageConfig.dismissable && peertubeLocalStorage.getItem(AppComponent.LS_BROADCAST_MESSAGE) === messageConfig.message) {
         return
       }
 
@@ -349,15 +352,8 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
     if (!instanceConfigWarningModal) return
     if (!instanceConfigWarningModal.canBeOpenByUser(user)) return
 
-    forkJoin([
-      this.serverService.getConfig().pipe(first()),
-      this.instanceService.getAboutWithCache().pipe(first())
-    ]).subscribe(([ config, about ]) => {
-      const instanceConfigWarningModalValue = this.instanceConfigWarningModal()
-      if (instanceConfigWarningModalValue.shouldAutoOpen(config, about)) {
-        instanceConfigWarningModalValue.show(about)
-      }
-    })
+    this.serverService.getConfig().pipe(first())
+      .subscribe(config => this.instanceConfigWarningModal().showIfNeeded(config))
   }
 
   private openAccountModalsIfNeeded (user: User) {

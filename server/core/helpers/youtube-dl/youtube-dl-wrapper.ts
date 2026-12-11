@@ -2,18 +2,17 @@ import { VideoResolutionType } from '@peertube/peertube-models'
 import { CONFIG } from '@server/initializers/config.js'
 import { ExecaError } from 'execa'
 import { move, pathExists, remove } from 'fs-extra/esm'
-import { readdir } from 'fs/promises'
-import { dirname, join } from 'path'
+import { join } from 'path'
 import { inspect } from 'util'
 import { isVideoFileExtnameValid } from '../custom-validators/videos.js'
 import { isResolvingToUnicastOnly } from '../dns.js'
 import { t } from '../i18n.js'
-import { logger, loggerTagsFactory } from '../logger.js'
+import { createLogger } from '../logger.js'
 import { generateVideoImportTmpPath } from '../utils.js'
 import { YoutubeDLCLI } from './youtube-dl-cli.js'
 import { YoutubeDLInfo, YoutubeDLInfoBuilder } from './youtube-dl-info-builder.js'
 
-const lTags = loggerTagsFactory('youtube-dl')
+const logger = createLogger('youtube-dl')
 
 export const YoutubeDlImportErrorCode = {
   FETCH_ERROR: 0,
@@ -94,7 +93,8 @@ export class YoutubeDLWrapper {
   constructor (
     private readonly url: string,
     private readonly enabledResolutions: VideoResolutionType[],
-    private readonly useBestFormat: boolean
+    private readonly useBestFormat: boolean,
+    private readonly cookiesPath?: string
   ) {
   }
 
@@ -106,7 +106,7 @@ export class YoutubeDLWrapper {
 
     await this.checkUnicastOrThrow(userLanguage)
 
-    const youtubeDL = await YoutubeDLCLI.safeGet()
+    const youtubeDL = await YoutubeDLCLI.safeGet({ cookiesPath: this.cookiesPath })
 
     try {
       const info = await youtubeDL.getInfo({
@@ -150,7 +150,7 @@ export class YoutubeDLWrapper {
 
     await this.checkUnicastOrThrow(userLanguage)
 
-    const youtubeDL = await YoutubeDLCLI.safeGet()
+    const youtubeDL = await YoutubeDLCLI.safeGet({ cookiesPath: this.cookiesPath })
 
     const list = await youtubeDL.getListInfo({
       url: this.url,
@@ -159,7 +159,7 @@ export class YoutubeDLWrapper {
     })
 
     if (!Array.isArray(list)) {
-      logger.debug(`List info from youtube-dl is not an array for ${this.url}.`, { info: inspect(list), ...lTags() })
+      logger.debug(`List info from youtube-dl is not an array for ${this.url}.`, { info: inspect(list) })
 
       throw new YoutubeDlImportError({
         message: t(`YoutubeDL could not get list info from ${this.url}: ${inspect(list)}`, userLanguage, { targetUrl: this.url }),
@@ -177,12 +177,12 @@ export class YoutubeDLWrapper {
 
     const cwd = CONFIG.STORAGE.TMP_DIR
 
-    const youtubeDL = await YoutubeDLCLI.safeGet()
+    const youtubeDL = await YoutubeDLCLI.safeGet({ cookiesPath: this.cookiesPath })
 
     const files = await youtubeDL.getSubs({ url: this.url, format: 'vtt', processOptions: { cwd } })
     if (!files) return []
 
-    logger.debug('Get subtitles from youtube dl.', { url: this.url, files, ...lTags() })
+    logger.debug('Get subtitles from youtube dl.', { url: this.url, files })
 
     const subtitles = files.reduce((acc, filename) => {
       const matched = filename.match(/\.([a-z]{2})(-[a-z]+)?\.(vtt|ttml)/i)
@@ -205,24 +205,26 @@ export class YoutubeDLWrapper {
     fileExt: string
     timeout: number
     userLanguage: string
+    maxFileSize?: number // In bytes
   }): Promise<string> {
-    const { fileExt, timeout, userLanguage } = options
+    const { fileExt, timeout, userLanguage, maxFileSize } = options
 
     await this.checkUnicastOrThrow(userLanguage)
 
     // Leave empty the extension, youtube-dl will add it
     const pathWithoutExtension = generateVideoImportTmpPath(this.url, '')
 
-    logger.info('Importing youtubeDL video %s to %s', this.url, pathWithoutExtension, lTags())
+    logger.info('Importing youtubeDL video %s to %s', this.url, pathWithoutExtension)
 
-    const youtubeDL = await YoutubeDLCLI.safeGet()
+    const youtubeDL = await YoutubeDLCLI.safeGet({ cookiesPath: this.cookiesPath })
 
     try {
-      await youtubeDL.download({
+      const output = await youtubeDL.download({
         url: this.url,
         format: YoutubeDLCLI.getYoutubeDLVideoFormat(this.enabledResolutions, this.useBestFormat),
         output: pathWithoutExtension,
         timeout,
+        maxFileSize,
         processOptions
       })
 
@@ -233,20 +235,25 @@ export class YoutubeDLWrapper {
 
       const path = await this.guessVideoPathWithExtension(pathWithoutExtension, fileExt)
       if (!path) {
-        const directoryContent = await readdir(dirname(pathWithoutExtension))
+        // youtube-dl exits successfully without downloading anything when the file exceeds --max-filesize
+        if (Number.isFinite(maxFileSize) && (output || []).some(line => line.includes('max-filesize'))) {
+          throw new Error(`The user video quota is exceeded: the file of ${this.url} is larger than the ${maxFileSize} remaining bytes`)
+        }
 
-        throw new Error(`Cannot guess path of ${pathWithoutExtension}. Directory content: ${directoryContent.join(', ')}`)
+        logger.debug('youtube-dl did not create the file %s.', pathWithoutExtension, { output })
+
+        throw new Error(`Cannot find the file downloaded by youtube-dl for ${this.url}`)
       }
 
       return path
     } catch (err) {
       this.guessVideoPathWithExtension(pathWithoutExtension, fileExt)
         .then(path => {
-          logger.debug('Error in youtube-dl import, deleting file if exists.', { err, pathToDelete: path, ...lTags() })
+          logger.debug('Error in youtube-dl import, deleting file if exists.', { err, pathToDelete: path })
 
           if (path) return remove(path)
         })
-        .catch(innerErr => logger.error('Cannot remove file in youtubeDL error.', { innerErr, ...lTags() }))
+        .catch(innerErr => logger.error('Cannot remove file in youtubeDL error.', { innerErr }))
 
       throw err
     }
@@ -269,9 +276,15 @@ export class YoutubeDLWrapper {
   }
 
   private async checkUnicastOrThrow (userLanguage: string) {
-    const host = new URL(this.url).hostname
+    let host: string
 
-    if (!await isResolvingToUnicastOnly(host)) {
+    try {
+      host = new URL(this.url).hostname
+    } catch {
+      host = undefined
+    }
+
+    if (!host || !await isResolvingToUnicastOnly(host)) {
       throw new YoutubeDlImportError({
         message: t(`URL {targetUrl} is not a unicast URL.`, userLanguage, { targetUrl: this.url }),
         code: YoutubeDlImportErrorCode.NOT_ONLY_UNICAST_URL

@@ -1,7 +1,18 @@
 /* oxlint-disable @typescript-eslint/no-unused-expressions,@typescript-eslint/require-await */
 
 import { sortObjectComparator } from '@peertube/peertube-core-utils'
-import { HttpStatusCode, UserAdminFlag, UserRole, VideoBlacklist, VideoBlacklistType, VideoPrivacy } from '@peertube/peertube-models'
+import {
+  AuditLogEntityType,
+  HttpStatusCode,
+  UserAdminFlag,
+  UserNotificationType,
+  UserNotificationType_Type,
+  UserRole,
+  VideoBlacklist,
+  VideoBlacklistType,
+  VideoBlacklistType_Type,
+  VideoPrivacy
+} from '@peertube/peertube-models'
 import {
   BlacklistCommand,
   cleanupTests,
@@ -118,7 +129,7 @@ describe('Test video blacklist', function () {
     })
 
     it('Should display nothing when applying automatic type filter', async function () {
-      const body = await command.list({ type: VideoBlacklistType.AUTO_BEFORE_PUBLISHED })
+      const body = await command.list({ type: VideoBlacklistType.AUTO_BY_INSTANCE_POLICY })
       expect(body.total).to.equal(0)
 
       const blacklistedVideos = body.data
@@ -171,6 +182,33 @@ describe('Test video blacklist', function () {
       const video = body.data.find(b => b.video.id === videoId)
 
       expect(video.reason).to.equal('my super reason updated')
+    })
+
+    it('Should set an internal note', async function () {
+      await command.update({ videoId, internalNote: 'internal moderation note' })
+
+      const body = await command.list()
+      const video = body.data.find(b => b.video.id === videoId)
+
+      expect(video.internalNote).to.equal('internal moderation note')
+    })
+
+    it('Should update the internal note', async function () {
+      await command.update({ videoId, internalNote: 'updated internal note' })
+
+      const body = await command.list()
+      const video = body.data.find(b => b.video.id === videoId)
+
+      expect(video.internalNote).to.equal('updated internal note')
+    })
+
+    it('Should clear the internal note', async function () {
+      await command.update({ videoId, internalNote: null })
+
+      const body = await command.list()
+      const video = body.data.find(b => b.video.id === videoId)
+
+      expect(video.internalNote).to.not.exist
     })
   })
 
@@ -251,7 +289,15 @@ describe('Test video blacklist', function () {
     })
 
     it('Should blacklist video 3 and keep it federated', async function () {
-      await command.add({ videoId: video3UUID, reason: 'super reason', unfederate: false })
+      // TODO: check reason and internal note
+      await command.add({ videoId: video3UUID, reason: 'super reason', internalNote: 'my internal note', unfederate: false })
+
+      {
+        const { data } = await servers[0].blacklist.list({ sort: '-createdAt' })
+        const blacklist = data[0]
+        expect(blacklist.reason).to.equal('super reason')
+        expect(blacklist.internalNote).to.equal('my internal note')
+      }
 
       await waitJobs(servers)
 
@@ -306,7 +352,7 @@ describe('Test video blacklist', function () {
       await makeActivityPubGetRequest(servers[0].url, `/videos/watch/${video3UUID}/dislikes`, HttpStatusCode.UNAUTHORIZED_401)
     })
 
-    it('Should remove the video from blacklist and refederate the video', async function () {
+    it('Should remove the video from blacklist and re-federate the video', async function () {
       await command.remove({ videoId: video4UUID })
 
       await waitJobs(servers)
@@ -317,7 +363,7 @@ describe('Test video blacklist', function () {
       }
     })
 
-    it('Should not crash when unfederating an internal blacklisted video', async function () {
+    it('Should not crash when un-federating an internal blacklisted video', async function () {
       const video = await servers[0].videos.quickUpload({ name: 'internal video', privacy: VideoPrivacy.INTERNAL })
       await command.add({ videoId: video.uuid, reason: 'super reason', unfederate: true })
     })
@@ -372,7 +418,7 @@ describe('Test video blacklist', function () {
     it('Should auto blacklist a public video on upload', async function () {
       const video = await servers[0].videos.quickUpload({ token: userWithoutFlag, name: 'blacklisted 1' })
 
-      const body = await command.list({ sort: '-createdAt', type: VideoBlacklistType.AUTO_BEFORE_PUBLISHED })
+      const body = await command.list({ sort: '-createdAt', type: VideoBlacklistType.AUTO_BY_INSTANCE_POLICY })
       expect(body.total).to.equal(1)
       expect(body.data[0].video.name).to.equal('blacklisted 1')
 
@@ -382,7 +428,7 @@ describe('Test video blacklist', function () {
     it('Should auto blacklist an unlisted video on upload', async function () {
       const video = await servers[0].videos.quickUpload({ token: userWithoutFlag, name: 'blacklisted 2', privacy: VideoPrivacy.UNLISTED })
 
-      const body = await command.list({ sort: '-createdAt', type: VideoBlacklistType.AUTO_BEFORE_PUBLISHED })
+      const body = await command.list({ sort: '-createdAt', type: VideoBlacklistType.AUTO_BY_INSTANCE_POLICY })
       expect(body.total).to.equal(2)
       expect(body.data[0].video.name).to.equal('blacklisted 2')
 
@@ -399,7 +445,7 @@ describe('Test video blacklist', function () {
         }
       })
 
-      const body = await command.list({ sort: '-createdAt', type: VideoBlacklistType.AUTO_BEFORE_PUBLISHED })
+      const body = await command.list({ sort: '-createdAt', type: VideoBlacklistType.AUTO_BY_INSTANCE_POLICY })
       expect(body.total).to.equal(3)
       expect(body.data[0].video.name).to.equal('blacklisted 3')
 
@@ -414,7 +460,7 @@ describe('Test video blacklist', function () {
       }
       const { video } = await servers[0].videoImports.importVideo({ token: userWithoutFlag, attributes })
 
-      const body = await command.list({ sort: '-createdAt', type: VideoBlacklistType.AUTO_BEFORE_PUBLISHED })
+      const body = await command.list({ sort: '-createdAt', type: VideoBlacklistType.AUTO_BY_INSTANCE_POLICY })
       expect(body.total).to.equal(4)
       expect(body.data[0].video.name).to.equal('URL import')
 
@@ -429,7 +475,7 @@ describe('Test video blacklist', function () {
       }
       const { video } = await servers[0].videoImports.importVideo({ token: userWithoutFlag, attributes })
 
-      const body = await command.list({ sort: '-createdAt', type: VideoBlacklistType.AUTO_BEFORE_PUBLISHED })
+      const body = await command.list({ sort: '-createdAt', type: VideoBlacklistType.AUTO_BY_INSTANCE_POLICY })
       expect(body.total).to.equal(5)
       expect(body.data[0].video.name).to.equal('Torrent import')
 
@@ -439,8 +485,321 @@ describe('Test video blacklist', function () {
     it('Should not auto blacklist a video on upload if the user has the bypass blacklist flag', async function () {
       await servers[0].videos.upload({ token: userWithFlag, attributes: { name: 'not blacklisted' } })
 
-      const body = await command.list({ type: VideoBlacklistType.AUTO_BEFORE_PUBLISHED })
+      const body = await command.list({ type: VideoBlacklistType.AUTO_BY_INSTANCE_POLICY })
       expect(body.total).to.equal(5)
+    })
+
+    describe('When changing the ownership of an auto blacklisted video', function () {
+      type NextOwner = { username: string, token: string, channelId: number, channelName: string }
+
+      let trusted: NextOwner
+      let untrusted: NextOwner
+      let root: NextOwner
+
+      async function giveVideo (videoId: string, fromToken: string, to: NextOwner) {
+        await servers[0].changeOwnership.createVideo({ token: fromToken, videoId, username: to.username })
+
+        const { data } = await servers[0].changeOwnership.listVideos({ token: to.token, sort: '-createdAt' })
+        await servers[0].changeOwnership.acceptVideo({ token: to.token, ownershipId: data[0].id, channelId: to.channelId })
+
+        await waitJobs(servers)
+      }
+
+      // No type: the video is not blocked, so it is federated
+      async function checkBlock (videoUUID: string, type?: VideoBlacklistType_Type) {
+        const { data } = await command.list({ sort: '-createdAt', count: 100 })
+        expect(data.find(b => b.video.uuid === videoUUID)?.type).to.equal(type)
+
+        const { data: remoteVideos } = await servers[1].videos.list({ count: 100 })
+        expect(remoteVideos.some(v => v.uuid === videoUUID)).to.equal(!type)
+      }
+
+      async function hasNotification (token: string, videoUUID: string, type: UserNotificationType_Type) {
+        const { data } = await servers[0].notifications.list({ token, count: 100, typeOneOf: [ type ] })
+
+        return data.some(n => n.video?.uuid === videoUUID)
+      }
+
+      async function checkReleaseSideEffects (options: {
+        videoUUID: string
+        owner: NextOwner
+        subscriberToken: string
+        released: boolean
+      }) {
+        const { videoUUID, owner, subscriberToken, released } = options
+
+        const auditLogQuery = { entityType: AuditLogEntityType.VIDEO_BLOCK, action: 'delete' as const, search: videoUUID }
+
+        if (released) {
+          const [ auditLog ] = await servers[0].logs.waitAuditLogs({ ...auditLogQuery, total: 1 })
+          expect(auditLog.user.username).to.equal(owner.username)
+          expect(auditLog.entity.video.uuid).to.equal(videoUUID)
+        } else {
+          const { total } = await servers[0].logs.listAuditLogs(auditLogQuery)
+          expect(total).to.equal(0)
+        }
+
+        expect(await hasNotification(owner.token, videoUUID, UserNotificationType.MY_VIDEO_PUBLISHED)).to.equal(released)
+        expect(await hasNotification(subscriberToken, videoUUID, UserNotificationType.NEW_VIDEO_FROM_SUBSCRIPTION)).to.equal(released)
+      }
+
+      before(async function () {
+        const getChannel = async (token: string) => {
+          const { id, name } = (await servers[0].users.getMyInfo({ token })).videoChannels[0]
+
+          return { channelId: id, channelName: name }
+        }
+
+        trusted = { username: 'user_with_flag', token: userWithFlag, ...await getChannel(userWithFlag) }
+        root = { username: 'root', token: servers[0].accessToken, ...await getChannel(servers[0].accessToken) }
+
+        const { token } = await servers[0].users.generate('other_user_without_flag')
+        untrusted = { username: 'other_user_without_flag', token, ...await getChannel(token) }
+
+        // Subscribe to the channels receiving the videos, to check new video notifications
+        for (const owner of [ trusted, untrusted ]) {
+          await servers[0].subscriptions.add({ targetUri: owner.channelName + '@' + servers[0].host })
+        }
+      })
+
+      it('Should keep the auto block if the next owner does not bypass auto blacklist', async function () {
+        const { uuid } = await servers[0].videos.quickUpload({ token: userWithoutFlag, name: 'transfer to untrusted' })
+        await giveVideo(uuid, userWithoutFlag, untrusted)
+
+        await checkBlock(uuid, VideoBlacklistType.AUTO_BY_INSTANCE_POLICY)
+        await checkReleaseSideEffects({ videoUUID: uuid, owner: untrusted, subscriberToken: servers[0].accessToken, released: false })
+      })
+
+      it('Should release the auto block if the next owner bypasses auto blacklist', async function () {
+        const { uuid } = await servers[0].videos.quickUpload({ token: userWithoutFlag, name: 'transfer to trusted' })
+        await giveVideo(uuid, userWithoutFlag, trusted)
+
+        await checkBlock(uuid)
+
+        const remoteVideo = await servers[1].videos.get({ id: uuid })
+        expect(remoteVideo.account.name).to.equal('user_with_flag')
+
+        await checkReleaseSideEffects({ videoUUID: uuid, owner: trusted, subscriberToken: servers[0].accessToken, released: true })
+      })
+
+      it('Should keep a manual block', async function () {
+        const { uuid } = await servers[0].videos.quickUpload({ token: userWithFlag, name: 'transfer manually blocked' })
+        await command.add({ videoId: uuid, reason: 'manual', unfederate: true })
+        await giveVideo(uuid, userWithFlag, root)
+
+        await checkBlock(uuid, VideoBlacklistType.MANUAL)
+      })
+
+      it('Should keep an auto tag policy block', async function () {
+        await servers[0].autoTags.updateServerVideoPolicies({ autoBlock: [ 'external-link' ] })
+
+        try {
+          const { uuid } = await servers[0].videos.upload({
+            token: userWithFlag,
+            attributes: { name: 'transfer auto tag blocked', description: 'Check example.com' }
+          })
+          await waitJobs(servers)
+
+          await giveVideo(uuid, userWithFlag, root)
+
+          await checkBlock(uuid, VideoBlacklistType.AUTO_BY_AUTO_TAG_POLICY)
+        } finally {
+          await servers[0].autoTags.updateServerVideoPolicies({ autoBlock: [] })
+        }
+      })
+
+      it('Should release the auto blocked videos of a channel if the next owner bypasses auto blacklist', async function () {
+        const channelName = 'channel_to_transfer'
+        const { id: channelId } = await servers[0].channels.create({ token: userWithoutFlag, attributes: { name: channelName } })
+        const { uuid } = await servers[0].videos.quickUpload({ token: userWithoutFlag, name: 'channel transfer', channelId })
+
+        await servers[0].subscriptions.add({ token: untrusted.token, targetUri: channelName + '@' + servers[0].host })
+
+        await servers[0].changeOwnership.createChannel({ token: userWithoutFlag, channelName, username: trusted.username })
+
+        const { data } = await servers[0].changeOwnership.listChannels({ token: trusted.token, sort: '-createdAt' })
+        await servers[0].changeOwnership.acceptChannel({ token: trusted.token, ownershipId: data[0].id })
+        await waitJobs(servers)
+
+        await checkBlock(uuid)
+        await checkReleaseSideEffects({ videoUUID: uuid, owner: trusted, subscriberToken: untrusted.token, released: true })
+      })
+    })
+  })
+
+  describe('When auto blacklist videos using automatic tags policies', function () {
+    let userToken: string
+    let userChannelId: number
+
+    async function listAutoBlacklistedVideos () {
+      const { data } = await command.list({ sort: '-createdAt' })
+
+      return data.filter(b => b.type === VideoBlacklistType.AUTO_BY_AUTO_TAG_POLICY)
+    }
+
+    async function expectVideoAutoBlacklisted (name: string) {
+      const data = await listAutoBlacklistedVideos()
+      const entry = data.find(b => b.video.name === name)
+
+      expect(entry, `Cannot find auto blacklisted video ${name}`).to.not.be.undefined
+
+      return entry
+    }
+
+    before(async function () {
+      await servers[0].config.disableAutoBlacklist()
+    })
+
+    describe('With built-in external link auto tag', function () {
+      before(async function () {
+        userToken = await servers[0].users.generateUserAndToken('auto_tag_policy_user')
+
+        const { videoChannels } = await servers[0].users.getMyInfo({ token: userToken })
+        userChannelId = videoChannels[0].id
+      })
+
+      it('Should setup server video auto-block policy for external-link tag', async function () {
+        await servers[0].autoTags.updateServerVideoPolicies({ autoBlock: [ 'external-link' ] })
+
+        const policies = await servers[0].autoTags.getServerVideoPolicies()
+        expect(policies.autoBlock).to.have.members([ 'external-link' ])
+      })
+
+      it('Should auto-blacklist video with external link when policy is set', async function () {
+        const beforeCount = (await listAutoBlacklistedVideos()).length
+
+        await servers[0].videos.upload({
+          token: userToken,
+          attributes: { name: 'video with link', description: 'Check example.com' }
+        })
+        await waitJobs(servers)
+
+        const data = await listAutoBlacklistedVideos()
+        expect(data).to.have.lengthOf(beforeCount + 1)
+        expect(data[0].video.name).to.equal('video with link')
+      })
+
+      it('Should not auto-blacklist video without matching tags', async function () {
+        const beforeCount = (await listAutoBlacklistedVideos()).length
+
+        await servers[0].videos.upload({
+          token: userToken,
+          attributes: { name: 'video without link', description: 'No external URL' }
+        })
+        await waitJobs(servers)
+
+        const data = await listAutoBlacklistedVideos()
+        expect(data).to.have.lengthOf(beforeCount)
+      })
+
+      it('Should clear policy and not auto-blacklist matching videos', async function () {
+        await servers[0].autoTags.updateServerVideoPolicies({ autoBlock: [] })
+
+        const policies = await servers[0].autoTags.getServerVideoPolicies()
+        expect(policies.autoBlock).to.have.lengthOf(0)
+
+        const beforeCount = (await listAutoBlacklistedVideos()).length
+
+        await servers[0].videos.upload({
+          token: userToken,
+          attributes: { name: 'video with link 2', description: 'Another example.com' }
+        })
+        await waitJobs(servers)
+
+        const data = await listAutoBlacklistedVideos()
+        expect(data).to.have.lengthOf(beforeCount)
+      })
+    })
+
+    describe('With watched words auto tags', function () {
+      before(async function () {
+        await servers[0].watchedWordsLists.createList({
+          listName: 'forbidden words',
+          words: [ 'badword' ]
+        })
+
+        await servers[0].autoTags.updateServerVideoPolicies({
+          autoBlock: [ 'forbidden words' ]
+        })
+      })
+
+      it('Should auto-blacklist video with watched words on upload', async function () {
+        const beforeCount = (await listAutoBlacklistedVideos()).length
+
+        await servers[0].videos.upload({
+          token: userToken,
+          attributes: { name: 'watched word upload', description: 'Contains badword' }
+        })
+        await waitJobs(servers)
+
+        const data = await listAutoBlacklistedVideos()
+        expect(data).to.have.lengthOf(beforeCount + 1)
+        await expectVideoAutoBlacklisted('watched word upload')
+      })
+
+      it('Should auto-blacklist video with watched words on update', async function () {
+        const beforeCount = (await listAutoBlacklistedVideos()).length
+        const { uuid } = await servers[0].videos.quickUpload({ token: userToken, name: 'watched word update' })
+
+        await waitJobs(servers)
+
+        await servers[0].videos.update({
+          token: userToken,
+          id: uuid,
+          attributes: { description: 'Contains badword after update' }
+        })
+        await waitJobs(servers)
+
+        const data = await listAutoBlacklistedVideos()
+        expect(data).to.have.lengthOf(beforeCount + 1)
+        await expectVideoAutoBlacklisted('watched word update')
+      })
+
+      it('Should auto-blacklist video with watched words on local import', async function () {
+        const beforeCount = (await listAutoBlacklistedVideos()).length
+
+        await servers[0].videoImports.importVideo({
+          token: userToken,
+          attributes: {
+            channelId: userChannelId,
+            targetUrl: FIXTURE_URLS.goodVideo,
+            name: 'watched word local import',
+            description: 'Contains badword from local import'
+          }
+        })
+        await waitJobs(servers)
+
+        const data = await listAutoBlacklistedVideos()
+        expect(data).to.have.lengthOf(beforeCount + 1)
+        await expectVideoAutoBlacklisted('watched word local import')
+      })
+
+      it('Should auto-blacklist video with watched words from federation', async function () {
+        const beforeCount = (await listAutoBlacklistedVideos()).length
+
+        await servers[1].videos.upload({
+          attributes: { name: 'watched word federation', description: 'Contains badword from remote server' }
+        })
+        await waitJobs(servers)
+
+        const data = await listAutoBlacklistedVideos()
+        expect(data).to.have.lengthOf(beforeCount + 1)
+        await expectVideoAutoBlacklisted('watched word federation')
+      })
+
+      it('Should not auto-blacklist a video if a word is added to the watched words list after the video upload', async function () {
+        const beforeCount = (await listAutoBlacklistedVideos()).length
+
+        await servers[0].videos.quickUpload({ token: userToken, name: 'banana' })
+        await waitJobs(servers)
+
+        await servers[0].watchedWordsLists.createList({ listName: 'banana forbidden', words: [ 'banana' ] })
+        await waitJobs(servers)
+
+        const afterCount = (await listAutoBlacklistedVideos()).length
+
+        expect(afterCount).to.equal(beforeCount)
+      })
     })
   })
 

@@ -1,4 +1,4 @@
-import { pick } from '@peertube/peertube-core-utils'
+import { exists, pick } from '@peertube/peertube-core-utils'
 import {
   RunnerJobGenerateStoryboardPayload,
   RunnerJobGenerateStoryboardPrivatePayload,
@@ -21,7 +21,9 @@ import {
   RunnerJobVideoStudioTranscodingPrivatePayload
 } from '@peertube/peertube-models'
 import { saveInTransactionWithRetries } from '@server/helpers/database-utils.js'
-import { logger, loggerTagsFactory } from '@server/helpers/logger.js'
+import { deleteFileAndCatch, isFileInsideDirectory } from '@server/helpers/fs.js'
+import { createLogger } from '@server/helpers/logger.js'
+import { CONFIG } from '@server/initializers/config.js'
 import { RUNNER_JOBS } from '@server/initializers/constants.js'
 import { sequelizeTypescript } from '@server/initializers/database.js'
 import { PeerTubeSocket } from '@server/lib/peertube-socket.js'
@@ -29,6 +31,9 @@ import { RunnerJobModel } from '@server/models/runner/runner-job.js'
 import { setAsUpdated } from '@server/models/shared/update.js'
 import { MRunnerJob } from '@server/types/models/runners/index.js'
 import { Transaction } from 'sequelize'
+import { commitPendingCompletion, registerPendingCompletion, unregisterPendingCompletion } from './shared/pending-completions.js'
+
+const logger = createLogger('runner')
 
 type CreateRunnerJobArg =
   | {
@@ -67,11 +72,7 @@ type CreateRunnerJobArg =
     privatePayload: RunnerJobTranscriptionPrivatePayload
   }
 
-export abstract class AbstractJobHandler<C, U extends RunnerJobUpdatePayload, S extends RunnerJobSuccessPayload> {
-  protected readonly lTags = loggerTagsFactory('runner')
-
-  // ---------------------------------------------------------------------------
-
+export abstract class AbstractJobHandler<C, UpdatePayload extends RunnerJobUpdatePayload, SuccessPayload extends RunnerJobSuccessPayload> {
   abstract create (options: C): Promise<MRunnerJob>
 
   protected async createRunnerJob (
@@ -83,100 +84,148 @@ export abstract class AbstractJobHandler<C, U extends RunnerJobUpdatePayload, S 
   ): Promise<MRunnerJob> {
     const { priority, dependsOnRunnerJob } = options
 
-    logger.debug('Creating runner job', { options, dependsOnRunnerJob, ...this.lTags(options.type) })
+    return logger.withContext([ options.type, options.jobUUID ], async () => {
+      const runnerJob = new RunnerJobModel({
+        ...pick(options, [ 'type', 'payload', 'privatePayload' ]),
 
-    const runnerJob = new RunnerJobModel({
-      ...pick(options, [ 'type', 'payload', 'privatePayload' ]),
+        uuid: options.jobUUID,
 
-      uuid: options.jobUUID,
+        state: dependsOnRunnerJob
+          ? RunnerJobState.WAITING_FOR_PARENT_JOB
+          : RunnerJobState.PENDING,
 
-      state: dependsOnRunnerJob
-        ? RunnerJobState.WAITING_FOR_PARENT_JOB
-        : RunnerJobState.PENDING,
+        dependsOnRunnerJobId: dependsOnRunnerJob?.id,
 
-      dependsOnRunnerJobId: dependsOnRunnerJob?.id,
+        priority
+      })
 
-      priority
+      await saveInTransactionWithRetries(runnerJob, Transaction.ISOLATION_LEVELS.READ_COMMITTED)
+
+      logger.debug('Created runner job', { options, dependsOnRunnerJob })
+
+      if (runnerJob.state === RunnerJobState.PENDING) {
+        PeerTubeSocket.Instance.sendAvailableJobsPingToRunners()
+      }
+
+      return runnerJob
     })
-
-    await saveInTransactionWithRetries(runnerJob, Transaction.ISOLATION_LEVELS.READ_COMMITTED)
-
-    if (runnerJob.state === RunnerJobState.PENDING) {
-      PeerTubeSocket.Instance.sendAvailableJobsPingToRunners()
-    }
-
-    return runnerJob
   }
 
   // ---------------------------------------------------------------------------
 
   protected abstract specificUpdate (options: {
     runnerJob: MRunnerJob
-    updatePayload?: U
+    updatePayload?: UpdatePayload
   }): Promise<void> | void
 
   async update (options: {
     runnerJob: MRunnerJob
     progress?: number
-    updatePayload?: U
+    updatePayload?: UpdatePayload
   }) {
     const { runnerJob, progress } = options
 
-    await this.specificUpdate(options)
+    await logger.withContext([ runnerJob.uuid, runnerJob.type ], async () => {
+      await this.specificUpdate(options)
 
-    if (progress) runnerJob.progress = progress
+      if (exists(progress)) runnerJob.progress = progress
 
-    if (!runnerJob.changed()) {
-      // Don't update updatedAt too often
-      if (runnerJob.updatedAt.getTime() > Date.now() - 2000) return
+      if (!runnerJob.changed()) {
+        // Don't update updatedAt too often
+        if (runnerJob.updatedAt.getTime() > Date.now() - 2000) return
 
-      try {
-        await setAsUpdated({ sequelize: sequelizeTypescript, table: 'runnerJob', id: runnerJob.id })
-      } catch (err) {
-        logger.warn('Cannot set remote job as updated', { err, ...this.lTags(runnerJob.id, runnerJob.type) })
+        try {
+          await setAsUpdated({ sequelize: sequelizeTypescript, table: 'runnerJob', id: runnerJob.id })
+        } catch (err) {
+          logger.warn('Cannot set remote job as updated', { err })
+        }
+
+        return
       }
 
-      return
-    }
-
-    await saveInTransactionWithRetries(runnerJob)
+      await saveInTransactionWithRetries(runnerJob)
+    })
   }
 
   // ---------------------------------------------------------------------------
 
   async complete (options: {
     runnerJob: MRunnerJob
-    resultPayload: S
+    resultPayload: SuccessPayload
   }) {
-    const { runnerJob } = options
+    const { runnerJob, resultPayload } = options
 
-    runnerJob.state = RunnerJobState.COMPLETING
-    await saveInTransactionWithRetries(runnerJob)
+    // A shutdown can abort it
+    const completion = registerPendingCompletion(runnerJob.uuid, { abortable: this.isCompletionAbortable() })
 
     try {
-      await this.specificComplete(options)
+      await logger.withContext([ runnerJob.uuid, runnerJob.type ], async () => {
+        runnerJob.state = RunnerJobState.COMPLETING
+        await saveInTransactionWithRetries(runnerJob)
 
-      runnerJob.state = RunnerJobState.COMPLETED
-    } catch (err) {
-      logger.error('Cannot complete runner job', { err, ...this.lTags(runnerJob.id, runnerJob.type) })
+        try {
+          await this.specificComplete(options)
 
-      runnerJob.state = RunnerJobState.ERRORED
-      runnerJob.error = err.message
+          runnerJob.state = RunnerJobState.COMPLETED
+        } catch (err) {
+          if (!completion.aborted) {
+            logger.error('Cannot complete runner job', { err })
+
+            runnerJob.state = RunnerJobState.ERRORED
+            runnerJob.error = err.message
+          }
+        } finally {
+          // specificComplete() moves whatever uploaded file it consumes into permanent storage
+          // Remove anything it left behind in tmp directory
+          this.cleanupResultPayloadFiles(resultPayload)
+        }
+
+        // The job has been given back to the runners: don't overwrite its state
+        if (completion.aborted) {
+          logger.info('Completion of runner job %s ended after being aborted by the shutdown', runnerJob.uuid)
+          return
+        }
+
+        // Synchronously after the check above: from now on, a shutdown cannot give the job back to the runners while its final state is saved
+        commitPendingCompletion(runnerJob.uuid)
+
+        runnerJob.progress = null
+        runnerJob.finishedAt = new Date()
+
+        await saveInTransactionWithRetries(runnerJob)
+
+        const [ affectedCount ] = await RunnerJobModel.updateDependantJobsOf(runnerJob)
+
+        if (affectedCount !== 0) PeerTubeSocket.Instance.sendAvailableJobsPingToRunners()
+      })
+    } finally {
+      unregisterPendingCompletion(completion)
     }
+  }
 
-    runnerJob.progress = null
-    runnerJob.finishedAt = new Date()
+  // A shutdown can give the job back to the runners while this process completes it
+  protected isCompletionAbortable () {
+    return false
+  }
 
-    await saveInTransactionWithRetries(runnerJob)
+  private cleanupResultPayloadFiles (resultPayload: SuccessPayload) {
+    for (const key of RUNNER_JOBS.UPLOADED_FILE_PAYLOAD_KEYS) {
+      const value = (resultPayload as Record<string, unknown>)?.[key]
+      if (typeof value !== 'string') continue
 
-    const [ affectedCount ] = await RunnerJobModel.updateDependantJobsOf(runnerJob)
+      // Uploaded files are stored by multer in the temporary directory: never delete anything else
+      if (!isFileInsideDirectory(value, CONFIG.STORAGE.TMP_DIR)) {
+        logger.error('Refusing to delete result payload file %s that is not in the temporary directory.', value)
+        continue
+      }
 
-    if (affectedCount !== 0) PeerTubeSocket.Instance.sendAvailableJobsPingToRunners()
+      deleteFileAndCatch(value)
+    }
   }
 
   protected abstract specificComplete (options: {
     runnerJob: MRunnerJob
-    resultPayload: S
+    resultPayload: SuccessPayload
   }): Promise<void> | void
 
   // ---------------------------------------------------------------------------
@@ -187,22 +236,24 @@ export abstract class AbstractJobHandler<C, U extends RunnerJobUpdatePayload, S 
   }) {
     const { runnerJob, fromParent } = options
 
-    await this.specificCancel(options)
+    await logger.withContext([ runnerJob.uuid, runnerJob.type ], async () => {
+      await this.specificCancel(options)
 
-    const cancelState = fromParent
-      ? RunnerJobState.PARENT_CANCELLED
-      : RunnerJobState.CANCELLED
+      const cancelState = fromParent
+        ? RunnerJobState.PARENT_CANCELLED
+        : RunnerJobState.CANCELLED
 
-    runnerJob.setToErrorOrCancel(cancelState)
+      runnerJob.setToErrorOrCancel(cancelState)
 
-    await saveInTransactionWithRetries(runnerJob)
+      await saveInTransactionWithRetries(runnerJob)
 
-    const children = await RunnerJobModel.listChildrenOf(runnerJob)
-    for (const child of children) {
-      logger.info(`Cancelling child job ${child.uuid} of ${runnerJob.uuid} because of parent cancel`, this.lTags(child.uuid))
+      const children = await RunnerJobModel.listChildrenOf(runnerJob)
+      for (const child of children) {
+        logger.info(`Cancelling child job ${child.uuid} of ${runnerJob.uuid} because of parent cancel`)
 
-      await this.cancel({ runnerJob: child, fromParent: true })
-    }
+        await this.cancel({ runnerJob: child, fromParent: true })
+      }
+    })
   }
 
   protected abstract specificCancel (options: {
@@ -219,17 +270,19 @@ export abstract class AbstractJobHandler<C, U extends RunnerJobUpdatePayload, S 
   }) {
     const { runnerJob, abortNotSupportedErrorMessage = 'Job has been aborted but it is not supported by this job type' } = options
 
-    if (this.isAbortSupported() !== true) {
-      return this.error({ runnerJob, message: abortNotSupportedErrorMessage })
-    }
+    await logger.withContext([ runnerJob.uuid, runnerJob.type ], async () => {
+      if (this.isAbortSupported() !== true) {
+        return this.error({ runnerJob, message: abortNotSupportedErrorMessage })
+      }
 
-    await this.specificAbort(options)
+      await this.specificAbort(options)
 
-    runnerJob.resetToPending()
+      runnerJob.resetToPending()
 
-    await saveInTransactionWithRetries(runnerJob)
+      await saveInTransactionWithRetries(runnerJob)
 
-    PeerTubeSocket.Instance.sendAvailableJobsPingToRunners()
+      PeerTubeSocket.Instance.sendAvailableJobsPingToRunners()
+    })
   }
 
   protected setAbortState (runnerJob: MRunnerJob) {
@@ -249,36 +302,38 @@ export abstract class AbstractJobHandler<C, U extends RunnerJobUpdatePayload, S 
   }) {
     const { runnerJob, message, fromParent } = options
 
-    const errorState = fromParent
-      ? RunnerJobState.PARENT_ERRORED
-      : RunnerJobState.ERRORED
+    await logger.withContext([ runnerJob.uuid, runnerJob.type ], async () => {
+      const errorState = fromParent
+        ? RunnerJobState.PARENT_ERRORED
+        : RunnerJobState.ERRORED
 
-    const nextState = errorState === RunnerJobState.ERRORED && this.isAbortSupported() && runnerJob.failures < RUNNER_JOBS.MAX_FAILURES
-      ? RunnerJobState.PENDING
-      : errorState
+      const nextState = errorState === RunnerJobState.ERRORED && this.isAbortSupported() && runnerJob.failures < RUNNER_JOBS.MAX_FAILURES
+        ? RunnerJobState.PENDING
+        : errorState
 
-    await this.specificError({ ...options, nextState })
+      await this.specificError({ ...options, nextState })
 
-    if (nextState === errorState) {
-      runnerJob.setToErrorOrCancel(nextState)
-      runnerJob.error = message
-    } else {
-      runnerJob.resetToPending()
-    }
-
-    await saveInTransactionWithRetries(runnerJob)
-
-    if (runnerJob.state === errorState) {
-      const children = await RunnerJobModel.listChildrenOf(runnerJob)
-
-      for (const child of children) {
-        logger.info(`Erroring child job ${child.uuid} of ${runnerJob.uuid} because of parent error`, this.lTags(child.uuid))
-
-        await this.error({ runnerJob: child, message: 'Parent error', fromParent: true })
+      if (nextState === errorState) {
+        runnerJob.setToErrorOrCancel(nextState)
+        runnerJob.error = message
+      } else {
+        runnerJob.resetToPending()
       }
-    } else {
-      PeerTubeSocket.Instance.sendAvailableJobsPingToRunners()
-    }
+
+      await saveInTransactionWithRetries(runnerJob)
+
+      if (runnerJob.state === errorState) {
+        const children = await RunnerJobModel.listChildrenOf(runnerJob)
+
+        for (const child of children) {
+          logger.info(`Erroring child job ${child.uuid} of ${runnerJob.uuid} because of parent error`)
+
+          await this.error({ runnerJob: child, message: 'Parent error', fromParent: true })
+        }
+      } else {
+        PeerTubeSocket.Instance.sendAvailableJobsPingToRunners()
+      }
+    })
   }
 
   protected abstract specificError (options: {

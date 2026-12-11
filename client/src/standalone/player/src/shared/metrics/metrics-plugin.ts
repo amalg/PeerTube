@@ -26,6 +26,7 @@ class MetricsPlugin extends Plugin {
   declare private lastPlayerNetworkInfo: PlayerNetworkInfo
 
   declare private metricsInterval: any
+  declare private onPlayHandler: () => void
 
   constructor (player: VideojsPlayer, options: MetricsPluginOptions) {
     super(player)
@@ -48,7 +49,7 @@ class MetricsPlugin extends Plugin {
     this.trackErrors()
     this.trackBufferStalled()
 
-    this.one('play', () => {
+    this.player.one('play', () => {
       this.player.on('video-change', () => {
         this.runMetricsIntervalOnPlay()
       })
@@ -63,7 +64,7 @@ class MetricsPlugin extends Plugin {
     super.dispose()
   }
 
-  private runMetricsIntervalOnPlay () {
+  private resetMetrics () {
     this.downloadedBytesP2P = 0
     this.downloadedBytesHTTP = 0
     this.uploadedBytesP2P = 0
@@ -73,14 +74,25 @@ class MetricsPlugin extends Plugin {
     this.bufferStalled = 0
 
     this.lastPlayerNetworkInfo = undefined
+  }
+
+  private runMetricsIntervalOnPlay () {
+    this.resetMetrics()
 
     debugLogger('Will track metrics on next play')
 
-    this.player.one('play', () => {
+    // The video may change several times before the user plays it
+    if (this.onPlayHandler) this.player.off('play', this.onPlayHandler)
+
+    this.onPlayHandler = () => {
+      this.onPlayHandler = undefined
+
       debugLogger('Tracking metrics')
 
       this.runMetricsInterval()
-    })
+    }
+
+    this.player.one('play', this.onPlayHandler)
   }
 
   private runMetricsInterval () {

@@ -1,7 +1,7 @@
 import { Activity, ActivityType } from '@peertube/peertube-models'
+import { VIEW_LIFETIME } from '@server/initializers/constants.js'
 import validator from 'validator'
-import { isAbuseReasonValid } from '../abuses.js'
-import { exists } from '../misc.js'
+import { exists, isDateValid } from '../misc.js'
 import { sanitizeAndCheckActorObject } from './actor.js'
 import { isCacheFileObjectValid } from './cache-file.js'
 import { isActivityPubUrlValid, isBaseActivityValid, isObjectValid } from './misc.js'
@@ -11,14 +11,24 @@ import { sanitizeAndCheckVideoCommentObject } from './video-comments.js'
 import { sanitizeAndCheckVideoTorrentObject } from './videos.js'
 import { isWatchActionObjectValid } from './watch-action.js'
 
+const collectionTypes = new Set([ 'Collection', 'CollectionPage', 'OrderedCollection', 'OrderedCollectionPage' ])
+
 export function isRootActivityValid (activity: any) {
-  return isCollection(activity) || isActivity(activity)
+  if (!exists(activity)) return false
+
+  if (collectionTypes.has(activity.type)) return isCollection(activity)
+
+  return isActivity(activity)
 }
 
 function isCollection (activity: any) {
-  return (activity.type === 'Collection' || activity.type === 'OrderedCollection') &&
-    validator.default.isInt(activity.totalItems, { min: 0 }) &&
-    Array.isArray(activity.items)
+  if (!validator.default.isInt(activity.totalItems + '', { min: 0 })) return false
+
+  if (activity.type === 'Collection' || activity.type === 'CollectionPage') {
+    return Array.isArray(activity.items)
+  }
+
+  return Array.isArray(activity.orderedItems)
 }
 
 function isActivity (activity: any) {
@@ -29,36 +39,51 @@ function isActivity (activity: any) {
 
 // ---------------------------------------------------------------------------
 
-const activityCheckers: { [P in ActivityType]: (activity: Activity) => boolean } = {
-  Create: isCreateActivityValid,
-  Update: isUpdateActivityValid,
-  Delete: isDeleteActivityValid,
-  Follow: isFollowActivityValid,
-  Accept: isAcceptActivityValid,
-  Reject: isRejectActivityValid,
-  Announce: isAnnounceActivityValid,
-  Undo: isUndoActivityValid,
-  Like: isLikeActivityValid,
-  View: isViewActivityValid,
-  Flag: isFlagActivityValid,
-  Dislike: isDislikeActivityValid,
-  ApproveReply: isApproveReplyActivityValid,
-  RejectReply: isRejectReplyActivityValid,
-  Download: isDownloadActivityValid
-}
+const activityCheckers = new Map<string, (activity: Activity) => boolean>(Object.entries(
+  {
+    Create: isCreateActivityValid,
+    Update: isUpdateActivityValid,
+    Delete: isDeleteActivityValid,
+    Follow: isFollowActivityValid,
+    Accept: isAcceptActivityValid,
+    Reject: isRejectActivityValid,
+    Announce: isAnnounceActivityValid,
+    Undo: isUndoActivityValid,
+    Like: isLikeActivityValid,
+    View: isViewActivityValid,
+    Flag: isFlagActivityValid,
+    Dislike: isDislikeActivityValid,
+    ApproveReply: isApproveReplyActivityValid,
+    RejectReply: isRejectReplyActivityValid,
+    Download: isDownloadActivityValid
+  } satisfies { [P in ActivityType]: (activity: Activity) => boolean }
+))
 
 export function isActivityValid (activity: any) {
-  const checker = activityCheckers[activity.type]
+  if (!activity || typeof activity !== 'object') return false
+
+  const checker = activityCheckers.get(activity.type)
   // Unknown activity type
   if (!checker) return false
+
+  if (activity.type === 'Create' && typeof activity.object === 'string') {
+    return isBaseActivityValid(activity, 'Create') && isActivityPubUrlValid(activity.object)
+  }
 
   return checker(activity)
 }
 
 export function isFlagActivityValid (activity: any) {
+  // The reason is sanitized when processing the activity
   return isBaseActivityValid(activity, 'Flag') &&
-    isAbuseReasonValid(activity.content) &&
-    isActivityPubUrlValid(activity.object)
+    isFlagObjectValid(activity.object)
+}
+
+// Mastodon sends an array with the flagged account and statuses
+function isFlagObjectValid (object: any) {
+  if (Array.isArray(object)) return object.length !== 0 && object.every(o => isObjectValid(o))
+
+  return isObjectValid(object)
 }
 
 export function isLikeActivityValid (activity: any) {
@@ -77,9 +102,22 @@ export function isAnnounceActivityValid (activity: any) {
 }
 
 export function isViewActivityValid (activity: any) {
-  return isBaseActivityValid(activity, 'View') &&
-    isActivityPubUrlValid(activity.actor) &&
-    isActivityPubUrlValid(activity.object)
+  if (!isBaseActivityValid(activity, 'View')) return false
+  if (!isActivityPubUrlValid(activity.actor)) return false
+  if (!isActivityPubUrlValid(activity.object)) return false
+
+  if (exists(activity.expires)) {
+    // isDateValid() expects a string
+    if (typeof activity.expires !== 'string' || !isDateValid(activity.expires)) return false
+
+    const expires = new Date(activity.expires).getTime()
+    if (isNaN(expires)) return false
+
+    // Add a 10x margin to the max expires to allow for some clock drift or custom view lifetime between servers
+    if (expires > new Date().getTime() + (VIEW_LIFETIME.VIEWER_COUNTER * 10)) return false
+  }
+
+  return true
 }
 
 export function isCreateActivityValid (activity: any) {
@@ -120,16 +158,25 @@ export function isFollowActivityValid (activity: any) {
 }
 
 export function isAcceptActivityValid (activity: any) {
-  return isBaseActivityValid(activity, 'Accept')
+  return isBaseActivityValid(activity, 'Accept') &&
+    isAcceptOrRejectObjectValid(activity.object)
 }
 
 export function isRejectActivityValid (activity: any) {
-  return isBaseActivityValid(activity, 'Reject')
+  return isBaseActivityValid(activity, 'Reject') &&
+    isAcceptOrRejectObjectValid(activity.object)
+}
+
+function isAcceptOrRejectObjectValid (object: any) {
+  return isActivityPubUrlValid(object) ||
+    (!!object && typeof object === 'object' && !Array.isArray(object))
 }
 
 export function isUndoActivityValid (activity: any) {
   return isBaseActivityValid(activity, 'Undo') &&
     (
+      // Some implementations (Pleroma...) only reference the activity to undo by its id
+      isActivityPubUrlValid(activity.object) ||
       isFollowActivityValid(activity.object) ||
       isLikeActivityValid(activity.object) ||
       isDislikeActivityValid(activity.object) ||

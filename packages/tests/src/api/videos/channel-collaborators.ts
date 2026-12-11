@@ -52,6 +52,12 @@ describe('Test channel collaborators', function () {
         expect(c).to.have.property('createdAt')
         expect(c).to.have.property('avatars')
         expect(c).to.have.property('ownerAccountId')
+        expect(c).to.have.property('ownerAccountName')
+      }
+
+      for (const c of me.videoChannelCollaborations) {
+        expect(c.ownerAccountId).to.be.above(0)
+        expect(c.ownerAccountName).to.not.be.empty
       }
     }
 
@@ -369,10 +375,15 @@ describe('Test channel collaborators', function () {
       })
 
       it('Should list playlists from collab channels', async function () {
-        for (const displayName of [ 'playlist1', 'playlist2' ]) {
+        const toCreate = [
+          { displayName: 'playlist1', privacy: VideoPrivacy.PUBLIC },
+          { displayName: 'playlist2', privacy: VideoPrivacy.UNLISTED }
+        ]
+
+        for (const { displayName, privacy } of toCreate) {
           const playlist = await servers[0].playlists.create({
             token: collaborator1,
-            attributes: { displayName, privacy: VideoPrivacy.PUBLIC, videoChannelId: channelCollabId }
+            attributes: { displayName, privacy, videoChannelId: channelCollabId }
           })
           playlistId = playlist.uuid
         }

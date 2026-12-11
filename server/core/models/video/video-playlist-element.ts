@@ -1,11 +1,6 @@
-import {
-  PlaylistElementObject,
-  VideoPlaylistElement,
-  VideoPlaylistElementType,
-  VideoPrivacy,
-  VideoPrivacyType
-} from '@peertube/peertube-models'
+import { PlaylistElementObject, VideoPlaylistElement, VideoPlaylistElementType, VideoPrivacy } from '@peertube/peertube-models'
 import { InternalEventEmitter } from '@server/lib/internal-event-emitter.js'
+import { PROTECTED_VIDEO_PRIVACIES } from '@server/lib/video-privacy.js'
 import { MUserAccountId } from '@server/types/models/index.js'
 import {
   type MVideoPlaylistElement,
@@ -46,7 +41,9 @@ import { ForAPIOptions, VideoModel, ScopeNames as VideoScopeNames } from './vide
   tableName: 'videoPlaylistElement',
   indexes: [
     {
-      fields: [ 'videoPlaylistId' ]
+      // Playlist elements are sorted by position (with id tie-break)
+      name: 'video_playlist_element_video_playlist_id_position_id',
+      fields: [ 'videoPlaylistId', 'position', 'id' ]
     },
     {
       fields: [ 'videoId' ]
@@ -233,7 +230,7 @@ export class VideoPlaylistElementModel extends SequelizeModel<VideoPlaylistEleme
           where: playlistWhere
         },
         {
-          attributes: [ 'url' ],
+          attributes: [ 'url', 'privacy' ],
           model: VideoModel.unscoped()
         }
       ],
@@ -395,16 +392,21 @@ export class VideoPlaylistElementModel extends SequelizeModel<VideoPlaylistEleme
     // Owned video, don't filter it
     if (accountId && video.VideoChannel.Account.id === accountId) return VideoPlaylistElementType.REGULAR
 
-    // Internal video?
-    if (video.privacy === VideoPrivacy.INTERNAL && accountId) return VideoPlaylistElementType.REGULAR
+    const isUnavailable = video.isBlacklisted() || video.isBlocked()
+
+    // Internal video? A blocked internal video must not be visible to logged in users
+    if (video.privacy === VideoPrivacy.INTERNAL && accountId) {
+      return isUnavailable
+        ? VideoPlaylistElementType.UNAVAILABLE
+        : VideoPlaylistElementType.REGULAR
+    }
 
     // Private, internal and password protected videos cannot be read without appropriate access (ownership, internal)
-    const protectedPrivacy = new Set<VideoPrivacyType>([ VideoPrivacy.PRIVATE, VideoPrivacy.INTERNAL, VideoPrivacy.PASSWORD_PROTECTED ])
-    if (protectedPrivacy.has(video.privacy)) {
+    if (PROTECTED_VIDEO_PRIVACIES.has(video.privacy)) {
       return VideoPlaylistElementType.PRIVATE
     }
 
-    if (video.isBlacklisted() || video.isBlocked()) return VideoPlaylistElementType.UNAVAILABLE
+    if (isUnavailable) return VideoPlaylistElementType.UNAVAILABLE
 
     return VideoPlaylistElementType.REGULAR
   }
@@ -417,11 +419,14 @@ export class VideoPlaylistElementModel extends SequelizeModel<VideoPlaylistEleme
   }
 
   toActivityPubObject (this: MVideoPlaylistElementAP): PlaylistElementObject {
+    // AP requests are anonymous: mask the URL of videos that cannot be publicly read
+    const canSeeVideoUrl = this.Video && !PROTECTED_VIDEO_PRIVACIES.has(this.Video.privacy)
+
     const base: PlaylistElementObject = {
       id: this.url,
       type: 'PlaylistElement',
 
-      url: this.Video?.url || null,
+      url: canSeeVideoUrl ? this.Video.url : null,
       position: this.position
     }
 

@@ -1,7 +1,7 @@
 import { VideoImport, type VideoImportPayload, VideoImportState, type VideoImportStateType } from '@peertube/peertube-models'
 import { CONFIG } from '@server/initializers/config.js'
 import { MVideoImport, MVideoImportDefault, MVideoImportFormattable } from '@server/types/models/video/video-import.js'
-import { Op } from 'sequelize'
+import { Op, Transaction } from 'sequelize'
 import {
   AllowNull,
   BelongsTo,
@@ -159,6 +159,10 @@ export class VideoImportModel extends SequelizeModel<VideoImportModel> {
     return VideoImportModel.findByPk(id)
   }
 
+  static loadByVideoIdAndPopulateVideo (videoId: number): Promise<MVideoImportDefault> {
+    return VideoImportModel.findOne({ where: { videoId } })
+  }
+
   static listUserVideoImportsForApi (options: ListVideoImportsOptions) {
     return Promise.all([
       new VideoImportListQueryBuilder(VideoImportModel.sequelize, options).list<MVideoImportFormattable>(),
@@ -235,6 +239,27 @@ export class VideoImportModel extends SequelizeModel<VideoImportModel> {
       },
       order: getSort('-createdAt')
     })
+  }
+
+  static loadByVideoId (videoId: number, transaction?: Transaction): Promise<MVideoImport> {
+    return VideoImportModel.unscoped().findOne({
+      where: { videoId },
+      transaction
+    })
+  }
+
+  static updateStateByIds (ids: number[], state: VideoImportStateType, error?: string) {
+    if (ids.length === 0) return
+    return VideoImportModel.update(
+      { state, error },
+      {
+        where: {
+          id: {
+            [Op.in]: ids
+          }
+        }
+      }
+    )
   }
 
   // ---------------------------------------------------------------------------

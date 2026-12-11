@@ -19,6 +19,7 @@ function pickCommonVideoQuery (query: VideosCommonQueryAfterSanitize) {
     'categoryOneOf',
     'licenceOneOf',
     'languageOneOf',
+    'aiUsageOneOf',
     'host',
     'privacyOneOf',
     'tagsOneOf',
@@ -66,7 +67,8 @@ function pickSearchChannelQuery (query: VideoChannelsSearchQueryAfterSanitize) {
     'hasVideos',
     'nsfw',
     'nsfwFlagsIncluded',
-    'nsfwFlagsExcluded'
+    'nsfwFlagsExcluded',
+    'aiUsageOneOf'
   ])
 }
 

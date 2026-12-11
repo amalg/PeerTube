@@ -1,7 +1,9 @@
 import { arrayify } from '@peertube/peertube-core-utils'
-import { logger } from '@server/helpers/logger.js'
+import { createLogger } from '@server/helpers/logger.js'
 import isPlainObject from 'lodash-es/isPlainObject.js'
 import { ModelStatic, Sequelize, Model as SequelizeModel } from 'sequelize'
+
+const logger = createLogger()
 
 /**
  * Build Sequelize models from sequelize raw query (that must use { nest: true } options)
@@ -124,15 +126,6 @@ export class ModelBuilder<T extends SequelizeModel> {
     const Model = this.findModelBuilder(tableName)
     if (!Model) {
       throw new Error(`Cannot find model builder for ${tableName}. You may have to add an alias in ModelBuilder class`)
-    }
-
-    if (!Model) {
-      logger.error(
-        'Cannot build model %s that does not exist',
-        this.buildSequelizeModelName(tableName),
-        { existing: this.sequelize.modelManager.all.map(m => m.name) }
-      )
-      return { created: false, model: null }
     }
 
     const model = Model.build(json, { raw: true, isNewRecord: false })

@@ -4,6 +4,7 @@ import { FfmpegCommand } from 'fluent-ffmpeg'
 import { readFile, writeFile } from 'fs/promises'
 import { dirname } from 'path'
 import { FFmpegCommandWrapper, FFmpegCommandWrapperOptions } from './ffmpeg-command-wrapper.js'
+import { checkTranscodingOutputOrThrow } from './ffmpeg-utils.js'
 import { ffprobePromise, getVideoStreamDimensionsInfo } from './ffprobe.js'
 import { presetCopy, presetVOD } from './shared/presets.js'
 
@@ -71,13 +72,13 @@ export type TranscodeVODOptions =
 export class FFmpegVOD {
   private readonly commandWrapper: FFmpegCommandWrapper
 
-  private ended = false
-
   constructor (options: FFmpegCommandWrapperOptions) {
     this.commandWrapper = new FFmpegCommandWrapper(options)
   }
 
   async transcode (options: TranscodeVODOptions) {
+    checkTranscodingOutputOrThrow(options)
+
     const builders: {
       [type in TranscodeVODOptionsType]: (options: TranscodeVODOptions) => Promise<void> | void
     } = {
@@ -100,12 +101,6 @@ export class FFmpegVOD {
     await this.commandWrapper.runCommand()
 
     await this.fixHLSPlaylistIfNeeded(options)
-
-    this.ended = true
-  }
-
-  isEnded () {
-    return this.ended
   }
 
   private async buildVODCommand (
@@ -146,7 +141,9 @@ export class FFmpegVOD {
       canCopyAudio,
       canCopyVideo,
       fps,
-      scaleFilterValue
+      scaleFilterValue,
+
+      chainComplexFilters: null
     })
   }
 
@@ -177,7 +174,9 @@ export class FFmpegVOD {
       canCopyVideo: true,
       videoStreamOnly: false,
       fps: options.fps,
-      scaleFilterValue: this.getScaleFilterValue({ resolution: options.resolution, portraitMode: false })
+      scaleFilterValue: this.getScaleFilterValue({ resolution: options.resolution, portraitMode: false }),
+
+      chainComplexFilters: null
     })
 
     command.outputOption('-preset:v veryfast')

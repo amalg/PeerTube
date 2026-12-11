@@ -1,5 +1,6 @@
 import express from 'express'
-import { FileStorage, HttpStatusCode, UserExportRequest, UserExportRequestResult, UserExportState } from '@peertube/peertube-models'
+import { auditLog, buildUserExportAuditEntity, getAuditActorFromRes } from '@server/lib/audit-log/index.js'
+import { FileStorage, HttpStatusCode, UserExportRequest, UserExportState } from '@peertube/peertube-models'
 import {
   asyncMiddleware,
   authenticate,
@@ -9,25 +10,23 @@ import {
 } from '../../../middlewares/index.js'
 import { UserExportModel } from '@server/models/user/user-export.js'
 import { getFormattedObjects } from '@server/helpers/utils.js'
-import { sequelizeTypescript } from '@server/initializers/database.js'
-import { JobQueue } from '@server/lib/job-queue/job-queue.js'
 import { CONFIG } from '@server/initializers/config.js'
+import { runTransaction } from '@server/helpers/database-utils.js'
+import { JobQueue } from '@server/lib/job-queue/job-queue.js'
 
 const userExportsRouter = express.Router()
 
-userExportsRouter.post('/:userId/exports/request',
+userExportsRouter.post(
+  '/:userId/exports/request',
   authenticate,
   asyncMiddleware(userExportRequestValidator),
   asyncMiddleware(requestExport)
 )
 
-userExportsRouter.get('/:userId/exports',
-  authenticate,
-  asyncMiddleware(userExportsListValidator),
-  asyncMiddleware(listUserExports)
-)
+userExportsRouter.get('/:userId/exports', authenticate, asyncMiddleware(userExportsListValidator), asyncMiddleware(listUserExports))
 
-userExportsRouter.delete('/:userId/exports/:id',
+userExportsRouter.delete(
+  '/:userId/exports/:id',
   authenticate,
   asyncMiddleware(userExportDeleteValidator),
   asyncMiddleware(deleteUserExport)
@@ -57,9 +56,11 @@ async function requestExport (req: express.Request, res: express.Response) {
   })
   exportModel.generateAndSetFilename()
 
-  await sequelizeTypescript.transaction(async transaction => {
+  await runTransaction(async transaction => {
     await exportModel.save({ transaction })
   })
+
+  auditLog.create(getAuditActorFromRes(res), () => buildUserExportAuditEntity({ user: res.locals.user, userExport: exportModel }))
 
   await JobQueue.Instance.createJob({ type: 'create-user-export', payload: { userExportId: exportModel.id } })
 
@@ -67,7 +68,7 @@ async function requestExport (req: express.Request, res: express.Response) {
     export: {
       id: exportModel.id
     }
-  } as UserExportRequestResult)
+  })
 }
 
 async function listUserExports (req: express.Request, res: express.Response) {
@@ -83,15 +84,21 @@ async function listUserExports (req: express.Request, res: express.Response) {
 async function deleteUserExport (req: express.Request, res: express.Response) {
   const userExport = res.locals.userExport
 
-  await sequelizeTypescript.transaction(async transaction => {
+  const result = await runTransaction(async transaction => {
     await userExport.reload({ transaction })
 
     if (!userExport.canBeSafelyRemoved()) {
-      return res.sendStatus(HttpStatusCode.CONFLICT_409)
+      res.sendStatus(HttpStatusCode.CONFLICT_409)
+      return false
     }
 
     await userExport.destroy({ transaction })
+
+    return true
   })
+  if (!result) return
+
+  auditLog.delete(getAuditActorFromRes(res), () => buildUserExportAuditEntity({ user: res.locals.user, userExport }))
 
   return res.sendStatus(HttpStatusCode.NO_CONTENT_204)
 }

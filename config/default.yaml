@@ -1371,13 +1371,14 @@ search:
     # If you did not disable local search in the client, you can decide to use the search index by default
     is_default_search: false
 
-  # Also search in video/playlist descriptions, not just titles
+  # Also search in playlist descriptions, not just playlist names
+  # Video searches always include descriptions
   extended_search:
     enabled: false
 
   # Local search matching method
-  # 'default': fuzzy trigram matching against the whole search string, so a result
-  #            matching only part of the query can still be returned
+  # 'default': PeerTube's search: every word (or word beginning) in the title or the
+  #            beginning of the description, or a title close to the whole search
   # 'hard-split': split the search into words and only return results where every
   #               word appears in the title or description
   search_method: 'default'

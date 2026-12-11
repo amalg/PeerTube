@@ -135,7 +135,6 @@ export type BuildVideosListQueryOptions = {
   durationMax?: number // seconds
 
   search?: string
-  extendedSearch?: boolean
   searchMethod?: 'default' | 'hard-split'
 
   isCount?: boolean

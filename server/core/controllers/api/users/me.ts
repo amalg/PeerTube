@@ -169,7 +169,6 @@ async function listMyVideos (req: express.Request, res: express.Response) {
       channelNameOneOf: req.query.channelNameOneOf,
       includeCollaborations: req.query.includeCollaborations || false,
 
-      extendedSearch: CONFIG.SEARCH.EXTENDED_SEARCH.ENABLED,
       searchMethod: CONFIG.SEARCH.SEARCH_METHOD,
 
       countVideos,

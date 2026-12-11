@@ -826,7 +826,7 @@
               labelText="Enable extended search"
               >
               <ng-container ngProjectAs="description">
-                <span i18n>When enabled, searches will also match against video descriptions and playlist descriptions, not just titles. This applies to both public search and user library search.</span>
+                <span i18n>When enabled, playlist searches also match playlist descriptions, not just playlist names. Video searches always include descriptions.</span>
               </ng-container>
             </my-peertube-checkbox>
           </div>
@@ -836,7 +836,7 @@
           <label i18n for="searchSearchMethod">Local search method</label>
 
           <div i18n class="form-group-description">
-            "Default" uses fuzzy trigram matching against the whole search, so results matching only part of the query can be returned.
+            "Default" is PeerTube's search: every word, or the beginning of every word, in the title or the beginning of the description, or a title close to the whole search.
             "Hard split" splits the search into words and only returns results where every word appears in the title or description.
           </div>
 

@@ -1239,7 +1239,6 @@ export class VideoModel extends SequelizeModel<VideoModel> {
         | 'hasHLSFiles'
         | 'hasWebVideoFiles'
         | 'search'
-        | 'extendedSearch'
         | 'searchMethod'
         | 'excludeAlreadyWatched'
         | 'excludeVideoIds'
@@ -1292,7 +1291,6 @@ export class VideoModel extends SequelizeModel<VideoModel> {
         'hasHLSFiles',
         'hasWebVideoFiles',
         'search',
-        'extendedSearch',
         'searchMethod',
         'excludeAlreadyWatched',
         'excludeVideoIds',
@@ -1343,7 +1341,6 @@ export class VideoModel extends SequelizeModel<VideoModel> {
     hasHLSFiles?: boolean
 
     search?: string
-    extendedSearch?: boolean
     searchMethod?: 'default' | 'hard-split'
 
     host?: string
@@ -1399,7 +1396,6 @@ export class VideoModel extends SequelizeModel<VideoModel> {
         'hasWebVideoFiles',
         'uuids',
         'search',
-        'extendedSearch',
         'searchMethod',
         'displayOnlyForFollower',
         'excludeAlreadyWatched'

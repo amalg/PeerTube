@@ -5,9 +5,15 @@ peertube.dngr.us.
 
 ## Fork and deployment
 
-- `develop` here is Amal's fork: upstream v8.2.2 plus fork commits (extended search, search method setting, player loop
-  controls, Docker changes, channel ranking). Remotes: `origin` = github.com/amalg/PeerTube, `upstream` =
-  Chocobozzz/PeerTube. Migration level 1040 (as v8.2.2).
+- `develop` here is Amal's fork: upstream v9.0.0 plus fork commits (search method setting, extended search for playlists,
+  player loop controls, followers page, search page playlist rows, Docker changes, channel ranking). Remotes: `origin` =
+  github.com/amalg/PeerTube, `upstream` = Chocobozzz/PeerTube. Migration level 1210 (as v9.0.0).
+- Upstream releases are merged as tags (`git merge v9.0.0`), not rebased. The v9.0.0 merge (2026-12-11, branch
+  `upgrade/v9.0.0`) had 16 conflicts; its commit message says how each was resolved.
+  - `config/config-schema.json` is generated from `config/default.yaml`, and CI's lint suite fails when it is stale. After
+    changing `default.yaml`, run `npm run generate-config-schema`; without the project's dependencies installed, a copy of
+    `scripts/generate-config-schema.ts` runs with only `js-yaml` and `tsx` installed next to it.
+  - 9.0 declares configuration keys with `dynamicKey()` / `staticKey()` in `server/core/initializers/config.ts`.
 - peertube.dngr.us is built from `origin/develop` on Beefcake: Docker Compose in `/home/amal/Docker/peertube`, service
   `peertube` built from `./src`, image `peertube-custom:latest`. The PFSENSE session operates Beefcake and deploys.
   Deploy: tag the running image for rollback (`peertube-custom:<name>`), `./backup.sh`, pull `./src`, `docker compose build
@@ -17,10 +23,9 @@ peertube.dngr.us.
 
 ## Fork constraints
 
-- Do not add INCLUDE (covering) indexes on this fork. Its sequelize 6.37.8 has no `pnpm-patches/sequelize.patch` (develop
-  has one), and the startup model sync's `showIndex` crashes on any INCLUDE index of a table ("Cannot read properties of
-  undefined (reading 'match')", postgres/query.js), whether the model declares it or it was created by hand. It works
-  again after the move to upstream 9.0.
+- Before 9.0, INCLUDE (covering) indexes crashed the startup model sync (sequelize 6.37.8 without
+  `pnpm-patches/sequelize.patch`). 9.0 has the patch. The channel ranking still runs without its covering index, since
+  upstream took migration number 1205.
 
 ## Channel ranking (recent views)
 
@@ -44,6 +49,22 @@ peertube.dngr.us.
   recentViews, total without hasVideos, user NSFW policy without `nsfw`). Possibly the same displayName 500 on the
   playlist search (unverified).
 
+## Search
+
+- `search.search_method` (admin configuration, "Local search method"):
+  - `default` is upstream's: since 9.0 a full text search over the name and the first 1000 characters of the description
+    (`videoSearch` table), plus a trigram match of the name, an exact tag and the UUID. `-match` sorts by a score in
+    steps of 0.1, then `publishedAt` descending.
+  - `hard-split` (the fork's; peertube.dngr.us uses it) keeps a video when each word of the search appears, as a
+    substring, in its name or anywhere in its description, or when the search is an exact tag or the UUID. `-match` lists the videos with every word in
+    the name first, then the others, each group newest first (`publishedAt`).
+- `search.extended_search.enabled` applies to playlist searches only (playlist descriptions); video searches include
+  descriptions in both methods.
+- Since 9.0 (upstream 4325c9fd8), channel searches, and playlist searches with the default method, of fewer than 3
+  characters no longer match parts of names, only names close to the whole search: "mu" doesn't find Music, "mus" does.
+  Hard split video and playlist searches still match parts of words of any length.
+- The DangerTube app's "Search on <platform>" sends `sort=-match`, so it gets the hard-split order.
+
 ## Testing
 
 - This Windows PC can't run Docker (see memory). Server tests ran in a throwaway Compose project on Beefcake operated by
@@ -54,4 +75,7 @@ peertube.dngr.us.
 - Test upload helper (`server.videos.upload`) defaults to `nsfw: true`; pass `nsfw: false` when a test filters NSFW.
 - Without whisper installed, `check-params/video-transcription` "Should fail to run transcription twice" (409 vs 204)
   and `notifications/caption-notifications` "transcription is enabled" fail; that's the environment, not the code.
-- Fork CI suite names are 8.2.2's (`api-1` ... `api-5`); develop uses `api-check-params-search` etc.
+- GitHub Actions runs upstream's Test workflow (17 suites, including `lint` and `client`) on every push of any branch to
+  `origin`, so pushing a branch tests it without a Linux box; `gh run list -R amalg/PeerTube --branch <branch>`. The search
+  tests are in the `api-check-params-search` suite. Pushing `develop` also starts CodeQL and Stats; Docker runs only on
+  `master`.

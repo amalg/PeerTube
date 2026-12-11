@@ -147,17 +147,30 @@ describe('Test channels ranked by recent views', function () {
     }
   })
 
-  it('Should combine a search with the ranking', async function () {
-    // The search also matches account display names, so the text must not occur in "root" or "user1"
-    const { names } = await search({ ...base, search: 'ha' })
-
-    expect(names).to.deep.equal([ 'Alpha', 'Charlie' ])
-  })
-
   it('Should rank on the channel list endpoint', async function () {
     const body = await server.channels.list({ sort: '-recentViews', hasVideos: true, nsfw: 'false' })
 
     expect(body.data.map(c => c.displayName)).to.deep.equal([ 'Alpha', 'Bravo', 'Charlie' ])
+  })
+
+  // Last, because it adds channels that the other tests would list
+  it('Should combine a search with the ranking', async function () {
+    this.timeout(60000)
+
+    // Ranked against the alphabetical order. Searches of fewer than 3 characters only match close names, so use a whole word
+    // The search also matches account display names, so the text must not occur in "root" or "user1"
+    const sierraOne = await createChannel('sierra_one_channel', 'Sierra One')
+    await uploadVideo({ channelId: sierraOne, views: 3 })
+
+    const sierraTwo = await createChannel('sierra_two_channel', 'Sierra Two')
+    await uploadVideo({ channelId: sierraTwo, views: 7 })
+
+    await waitJobs([ server ])
+
+    const { names, total } = await search({ ...base, search: 'sierra' })
+
+    expect(names).to.deep.equal([ 'Sierra Two', 'Sierra One' ])
+    expect(total).to.equal(2)
   })
 
   after(async function () {

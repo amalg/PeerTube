@@ -814,6 +814,26 @@ describe('Test videos search', function () {
       expect(body.data[0].name).to.equal('hard split alpha video')
     })
 
+    it('Should list videos with every word in their title first, then the others, each newest first', async function () {
+      this.timeout(120000)
+
+      // Uploaded oldest first. Each video has both words, in its title, its description or both
+      const olderTitleMatch = await uploadAndWaitJobs({ name: 'Field notes on quokkas near a zeppelin hangar' })
+      const exactTitleMatch = await uploadAndWaitJobs({ name: 'quokka zeppelin' })
+      const descriptionMatch = await uploadAndWaitJobs({ name: 'Island wildlife', description: 'A quokka watching a zeppelin' })
+      const splitMatch = await uploadAndWaitJobs({ name: 'quokka breakfast', description: 'Seen from a zeppelin' })
+      const newerTitleMatch = await uploadAndWaitJobs({ name: 'Zeppelin over quokka island' })
+
+      const expectedIds = [ newerTitleMatch.id, exactTitleMatch.id, olderTitleMatch.id, splitMatch.id, descriptionMatch.id ]
+
+      const body = await command.searchVideos({ search: 'quokka zeppelin', sort: '-match' })
+      expect(body.data.map(video => video.id)).to.deep.equal(expectedIds)
+
+      // This list relies on another SQL query
+      const { data } = await server.videos.listMyVideos({ search: 'quokka zeppelin', sort: '-match', includeCollaborations: true })
+      expect(data.map(video => video.id)).to.deep.equal(expectedIds)
+    })
+
     after(async function () {
       await server.config.updateExistingConfig({
         newConfig: {

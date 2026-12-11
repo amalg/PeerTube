@@ -3,7 +3,7 @@ import { WEBSERVER } from '@server/initializers/constants.js'
 import { AbstractListQuery, AbstractListQueryOptions } from '@server/models/shared/abstract-list-query.js'
 import { buildBlockedAccountSQL } from '@server/models/shared/sql/common-helpers.js'
 import { buildServerIdsFollowedBy, getPlaylistSort } from '@server/models/shared/index.js'
-import { buildLikeSearch, canUseLikeSearch, truncateSearch } from '@server/models/shared/query.js'
+import { buildHardSplitTerms, buildLikeSearch, canUseLikeSearch, truncateSearch } from '@server/models/shared/query.js'
 import { Sequelize } from 'sequelize'
 import { VideoPlaylistTableAttributes } from './video-playlist-table-attributes.js'
 
@@ -156,7 +156,7 @@ export class VideoPlaylistListQueryBuilder extends AbstractListQuery {
 
       // Hard split only applies when the search actually contains at least one word
       const splitTerms = this.options.searchMethod === 'hard-split'
-        ? search.trim().split(/\s+/).filter(t => t.length !== 0)
+        ? buildHardSplitTerms(search)
         : []
 
       if (splitTerms.length !== 0) {

@@ -12,7 +12,7 @@ import {
 import { exists } from '@server/helpers/custom-validators/misc.js'
 import { WEBSERVER } from '@server/initializers/constants.js'
 import { buildSortDirectionAndField, throwOnInvalidSortColumnName } from '@server/models/shared/index.js'
-import { buildLikeSearch, canUseLikeSearch, hasTrigramChars, truncateSearch } from '@server/models/shared/query.js'
+import { buildHardSplitTerms, buildLikeSearch, canUseLikeSearch, hasTrigramChars, truncateSearch } from '@server/models/shared/query.js'
 import { MUserAccountId, MUserId } from '@server/types/models/index.js'
 import { Transaction } from 'sequelize'
 import validator from 'validator'
@@ -890,7 +890,7 @@ export class VideosIdListQueryBuilder extends AbstractRunQuery {
 
     // Hard split only applies when the search actually contains at least one word
     const splitTerms = searchMethod === 'hard-split'
-      ? search.trim().split(/\s+/).filter(t => t.length !== 0)
+      ? buildHardSplitTerms(search)
       : []
 
     if (splitTerms.length !== 0) {

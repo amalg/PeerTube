@@ -95,7 +95,26 @@ function canUseLikeSearch (search: string) {
   return hasTrigramChars(search) && search.trim().length >= LIKE_SEARCH_MIN_LENGTH
 }
 
+// Each word of a hard split search adds LIKE conditions on the name and the whole description, so limit them as the full
+// text search does
+const HARD_SPLIT_MAX_TERMS = 10
+
+// Different words of a hard split search, ignoring case, at most HARD_SPLIT_MAX_TERMS of them
+function buildHardSplitTerms (search: string) {
+  const terms = new Set<string>()
+
+  for (const term of search.trim().split(/\s+/)) {
+    if (term.length === 0) continue
+
+    terms.add(term.toLowerCase())
+    if (terms.size >= HARD_SPLIT_MAX_TERMS) break
+  }
+
+  return Array.from(terms)
+}
+
 export {
+  buildHardSplitTerms,
   buildLikeSearch,
   buildWhereIdOrUUID,
   canUseLikeSearch,

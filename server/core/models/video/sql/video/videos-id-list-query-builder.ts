@@ -1001,17 +1001,15 @@ export class VideosIdListQueryBuilder extends AbstractRunQuery {
 
     const escapedSearch = this.sequelize.escape(search)
 
-    const searchExpr = `lower(immutable_unaccent(${escapedSearch}))`
     const nameExpr = 'lower(immutable_unaccent("video"."name"))'
     const descriptionExpr = `lower(immutable_unaccent(COALESCE("video"."description", '')))`
 
-    const termsMatch = '(' +
-      terms.map(term => {
-        const likeExpr = `lower(immutable_unaccent(${this.sequelize.escape(buildLikeSearch(term))}))`
+    const likeExprs = terms.map(term => `lower(immutable_unaccent(${this.sequelize.escape(buildLikeSearch(term))}))`)
 
-        return `(${nameExpr} LIKE ${likeExpr} OR ${descriptionExpr} LIKE ${likeExpr})`
-      }).join(' AND ') +
+    const termsMatch = '(' +
+      likeExprs.map(likeExpr => `(${nameExpr} LIKE ${likeExpr} OR ${descriptionExpr} LIKE ${likeExpr})`).join(' AND ') +
       ')'
+    const nameMatch = '(' + likeExprs.map(likeExpr => `${nameExpr} LIKE ${likeExpr}`).join(' AND ') + ')'
 
     const matchConditions = [ termsMatch ]
 
@@ -1030,10 +1028,9 @@ export class VideosIdListQueryBuilder extends AbstractRunQuery {
 
     if (isCount) return
 
-    // Similarity of the whole search, a description match counting half: exact tag and UUID matches don't add similarity
-    let attribute = `CASE WHEN ${termsMatch} THEN ` +
-      `GREATEST(word_similarity(${searchExpr}, ${nameExpr}), word_similarity(${searchExpr}, ${descriptionExpr}) * 0.5) ` +
-      'ELSE 0 END'
+    // Two groups: videos with every word in their name first, then the others (words in the description, exact tag or UUID)
+    // The "match" sort orders each group by publication date
+    let attribute = `CASE WHEN ${nameMatch} THEN 1 ELSE 0 END`
 
     if (this.group) attribute = `AVG(${attribute})`
 

@@ -80,6 +80,23 @@ peertube.dngr.us.
   of words of any length.
 - The DangerTube app's "Search on <platform>" sends `sort=-match`, so it gets the hard-split order.
 
+## Publication date (original date first)
+
+- A video's publication date is `originallyPublishedAt` when set, else `publishedAt` (`getVideoPublicationDate` in
+  `server/core/helpers/video.ts`). peertube.dngr.us mirrors YouTube videos and sets `originallyPublishedAt` to YouTube's
+  publish time, so channel pages, search and subscriptions show and sort by that date, not the mirror date.
+- Used by: `publishedAt` in the API formatter; every `publishedAt` sort of `VideosIdListQueryBuilder` (mapped to the
+  existing `originallyPublishedAt` sort and its `video_published_at_for_order` index, so the default video sort, channel,
+  account and subscription lists, feeds, overviews and recommendations); the tie order of `-match`; the `startDate` /
+  `endDate` search filters; the sitemap's `publication_date`; the watch page's JSON-LD.
+- Unchanged: the stored `publishedAt` (PeerTube resets it to now when a private video becomes public, which is why the
+  date is computed rather than stored), ActivityPub, the trending/hot/best scores, the redundancy strategy.
+- Upstream tests changed to the fork behaviour: `search-videos` (start date, advanced search order), `user-import`,
+  and the shared helpers `completeVideoCheck` (`shared/videos.ts`) and `prepareImportExportTests` (`shared/import-export.ts`).
+  The fork's own tests: `packages/tests/src/api/videos/original-publish-date.ts`.
+- The `peertube-plugin-sort-originally-published-at` plugin on peertube.dngr.us did part of this for some lists; it is
+  redundant with this change.
+
 ## Testing
 
 - This Windows PC can't run Docker (see memory). Server tests ran in a throwaway Compose project on Beefcake operated by

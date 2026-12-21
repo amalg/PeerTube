@@ -410,7 +410,9 @@ export async function prepareImportExportTests (options: {
 
   await server.channelCollaborators.addEditor({ channel: 'root_channel', editorToken: noahToken, editor: 'noah' })
 
-  const { data: noahVideos } = await server.videos.listMyVideos({ token: noahToken, sort: '-publishedAt' })
+  // Fork: the export keeps the stored publishedAt order, which the publishedAt sort no longer follows (it sorts by the
+  // original publication date first). None of Noah's videos changes privacy after upload, so that order is their upload order
+  const { data: noahVideos } = await server.videos.listMyVideos({ token: noahToken, sort: '-createdAt' })
   const noahVODNames = noahVideos.filter(v => !v.isLive).map(v => v.name)
 
   return {

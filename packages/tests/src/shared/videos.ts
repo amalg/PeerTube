@@ -265,8 +265,14 @@ export async function completeVideoCheck (options: {
   expect(video.downloadEnabled).to.equal(attributes.downloadEnabled)
 
   expect(dateIsValid(video.createdAt)).to.be.true
-  expect(dateIsValid(video.publishedAt)).to.be.true
   expect(dateIsValid(video.updatedAt)).to.be.true
+
+  // Fork: a video first published elsewhere is published at its original publication date
+  if (attributes.originallyPublishedAt) {
+    expect(video.publishedAt).to.equal(attributes.originallyPublishedAt)
+  } else {
+    expect(dateIsValid(video.publishedAt)).to.be.true
+  }
 
   if (attributes.publishedAt) {
     expect(video.publishedAt).to.equal(attributes.publishedAt)

@@ -15,6 +15,7 @@ import { VideoStatsManager } from '@server/lib/stats/video-stats-manager.js'
 import { getLocalVideoFileMetadataUrl } from '@server/lib/video-urls.js'
 import { generateMagnetUri } from '@server/lib/webtorrent.js'
 import { isArray } from '../../../helpers/custom-validators/misc.js'
+import { getVideoPublicationDate } from '../../../helpers/video.js'
 import {
   REDUNDANCY,
   VIDEO_AI_USAGES,
@@ -153,7 +154,7 @@ export function videoModelToFormattedJSON (video: MVideoFormattable, options: Vi
     embedPath: video.getEmbedStaticPath(),
     createdAt: video.createdAt,
     updatedAt: video.updatedAt,
-    publishedAt: video.publishedAt,
+    publishedAt: getVideoPublicationDate(video),
     originallyPublishedAt: video.originallyPublishedAt,
 
     isLive: video.isLive,

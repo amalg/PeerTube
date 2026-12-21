@@ -424,7 +424,8 @@ function runTest (withObjectStorage: boolean) {
         expect(publicVideo.privacy.id).to.equal(VideoPrivacy.PUBLIC)
 
         expect(publicVideo.originallyPublishedAt).to.exist
-        expect(new Date(publicVideo.originallyPublishedAt)).to.be.below(new Date(publicVideo.publishedAt))
+        // Fork: the API gives the original publication date as the publication date
+        expect(publicVideo.publishedAt).to.equal(publicVideo.originallyPublishedAt)
 
         const playerSetting = await remoteServer.playerSettings.getForVideo({
           videoId: publicVideo.uuid,

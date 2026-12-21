@@ -1,6 +1,7 @@
 import { addQueryParams, escapeHTML } from '@peertube/peertube-core-utils'
 import { HttpStatusCode, VideoPrivacy, VideoResolution } from '@peertube/peertube-models'
 import { Memoize } from '@server/helpers/memoize.js'
+import { getVideoPublicationDate } from '@server/helpers/video.js'
 import { getCachedMuteOfServer } from '@server/lib/blocklist.js'
 import { getVideoRSSFeeds } from '@server/lib/rss.js'
 import { VideoCaptionModel } from '@server/models/video/video-caption.js'
@@ -147,7 +148,7 @@ export class VideoHtml {
       },
 
       video: {
-        publishedAt: video.publishedAt.toISOString(),
+        publishedAt: getVideoPublicationDate(video).toISOString(),
         duration: video.duration,
 
         contentUrl: this.getContentUrl(video),

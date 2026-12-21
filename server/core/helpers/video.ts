@@ -3,6 +3,13 @@ import { CONFIG } from '@server/initializers/config.js'
 import { isStreamingPlaylist, MStreamingPlaylistVideo, MVideo } from '@server/types/models/index.js'
 import express from 'express'
 
+// Fork: a video is published when it was first published. For a video first published elsewhere (a mirror),
+// that is its original publication date; otherwise the date it was published on this instance.
+// Keep in sync with the publishedAt sort and date filters of VideosIdListQueryBuilder.
+export function getVideoPublicationDate (video: Pick<MVideo, 'publishedAt' | 'originallyPublishedAt'>) {
+  return video.originallyPublishedAt ?? video.publishedAt
+}
+
 export function getVideoThumbnailFile (files: express.UploadFiles): Express.Multer.File {
   const file = files?.['previewfile'] || files?.['thumbnailfile']
   if (!file) return undefined

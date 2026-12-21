@@ -450,7 +450,11 @@ export class VideosIdListQueryBuilder extends AbstractRunQuery {
     if (options.sort) {
       const { direction, field } = buildSortDirectionAndField(options.sort)
 
-      sortColumn = field
+      // Fork: a video is published when it was first published (getVideoPublicationDate), so sorting by
+      // publication date is sorting by the original publication date when there is one
+      sortColumn = field === 'publishedAt'
+        ? 'originallyPublishedAt'
+        : field
       sortDirection = direction
     }
 
@@ -1042,12 +1046,13 @@ export class VideosIdListQueryBuilder extends AbstractRunQuery {
   }
 
   private whereStartDate (startDate: string) {
-    this.and.push('"video"."publishedAt" >= :startDate')
+    // Fork: the publication date of getVideoPublicationDate
+    this.and.push('COALESCE("video"."originallyPublishedAt", "video"."publishedAt") >= :startDate')
     this.replacements.startDate = startDate
   }
 
   private whereEndDate (endDate: string) {
-    this.and.push('"video"."publishedAt" <= :endDate')
+    this.and.push('COALESCE("video"."originallyPublishedAt", "video"."publishedAt") <= :endDate')
     this.replacements.endDate = endDate
   }
 
@@ -1093,8 +1098,9 @@ export class VideosIdListQueryBuilder extends AbstractRunQuery {
 
     let videoAttributesForSort: string[] = []
 
-    if (column === 'originallyPublishedAt') {
+    if (column === 'originallyPublishedAt' || column === 'match') {
       // Keep in sync with the "video_published_at_for_order" index of VideoModel
+      // The match sort uses it to order equally relevant results (fork: by publication date, see getVideoPublicationDate)
       this.attributes.push(
         `COALESCE("video"."originallyPublishedAt", "video"."publishedAt") AS "publishedAtForOrder"`
       )
@@ -1178,8 +1184,6 @@ export class VideosIdListQueryBuilder extends AbstractRunQuery {
       attribute += 'AS "score"'
       this.attributes.push(attribute)
       videoAttributesForSort = [ '"likes"', '"dislikes"', '"views"', '"comments"', '"publishedAt"' ]
-    } else if (column === 'match') {
-      videoAttributesForSort = [ '"publishedAt"' ]
     } else {
       videoAttributesForSort = [ `"${column}"` ]
     }
@@ -1211,7 +1215,7 @@ export class VideosIdListQueryBuilder extends AbstractRunQuery {
 
     if (column === 'match') { // Search
       firstSort = '"similarity"'
-      secondarySort = '"video"."publishedAt" DESC, '
+      secondarySort = '"publishedAtForOrder" DESC, '
     } else if (column === 'originallyPublishedAt') {
       firstSort = '"publishedAtForOrder"'
     } else if (column === 'localVideoFilesSize') {

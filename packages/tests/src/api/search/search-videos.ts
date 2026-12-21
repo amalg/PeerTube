@@ -335,14 +335,15 @@ describe('Test videos search', function () {
       startDate
     }
 
+    // Fork: the start date applies to the publication date, the original one when there is one,
+    // so video 7 (uploaded after the start date, originally published in 2019) is left out
     const body = await command.advancedVideoSearch({ search: query })
-    expect(body.total).to.equal(4)
+    expect(body.total).to.equal(3)
 
     const videos = body.data
     expect(videos[0].name).to.equal('1111 2222 3333 - 8')
-    expect(videos[1].name).to.equal('1111 2222 3333 - 7')
-    expect(videos[2].name).to.equal('1111 2222 3333 - 6')
-    expect(videos[3].name).to.equal('1111 2222 3333 - 5')
+    expect(videos[1].name).to.equal('1111 2222 3333 - 6')
+    expect(videos[2].name).to.equal('1111 2222 3333 - 5')
   })
 
   it('Should make an advanced search', async function () {
@@ -354,14 +355,16 @@ describe('Test videos search', function () {
       licenceOneOf: [ 1, 4 ]
     }
 
+    // Fork: equally relevant results are ordered by publication date, the original one when there is one,
+    // so video 7 (originally published in 2019) comes last
     const body = await command.advancedVideoSearch({ search: query })
     expect(body.total).to.equal(4)
 
     const videos = body.data
     expect(videos[0].name).to.equal('1111 2222 3333 - 8')
-    expect(videos[1].name).to.equal('1111 2222 3333 - 7')
-    expect(videos[2].name).to.equal('1111 2222 3333 - 6')
-    expect(videos[3].name).to.equal('1111 2222 3333')
+    expect(videos[1].name).to.equal('1111 2222 3333 - 6')
+    expect(videos[2].name).to.equal('1111 2222 3333')
+    expect(videos[3].name).to.equal('1111 2222 3333 - 7')
   })
 
   it('Should make an advanced search and sort results', async function () {

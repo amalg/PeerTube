@@ -2,6 +2,7 @@ import { forceNumber } from '@peertube/peertube-core-utils'
 import { HttpStatusCode, VideoFileStream, VideoInclude, VideoIncludeType } from '@peertube/peertube-models'
 import { createLogger } from '@server/helpers/logger.js'
 import { mdToUnescapedPlainText } from '@server/helpers/markdown.js'
+import { getVideoPublicationDate } from '@server/helpers/video.js'
 import { ServerConfigManager } from '@server/lib/server-config-manager.js'
 import { Hooks } from '@server/lib/plugins/hooks.js'
 import { allowReplicaReadsToController } from '@server/middlewares/replica-reads.js'
@@ -250,7 +251,7 @@ function buildVideoUrl (v: MVideoSitemap): SitemapItemLoose {
         'content_loc': contentLoc,
         'duration': v.duration,
         'view_count': v.views,
-        'publication_date': v.publishedAt.toISOString(),
+        'publication_date': getVideoPublicationDate(v).toISOString(),
         'uploader': v.VideoChannel.getDisplayName(),
         'uploader:info': v.VideoChannel.getClientUrl(),
         'live': v.isLive ? EnumYesNo.YES : EnumYesNo.NO,

@@ -25,6 +25,13 @@ peertube.dngr.us.
   the NFS video mounts, while the migrations to 1210 took seconds. Rollback (image `peertube-custom:8.2.2-pre-9.0`, the
   PostgreSQL 13 data directory and a Redis snapshot) is kept until about 2026-12-25. The HA session ran it; its runbook
   is `docs/superpowers/plans/2026-12-11-peertube-9.0-upgrade.md` in the home-assistant repo.
+- 2026-12-21: deployed `81b2cda3f` (the original publication date as the publication date), image
+  `peertube-custom:9.0.0-81b2cda3f`. Rollback image: `peertube-custom:9.0.0-a60eb5dc8`. Back in about 90 seconds. GitHub
+  Actions started no run for the pushes that day, so the tests ran in a throwaway Compose project on Beefcake: the new
+  test file failed on the tests-only commit, then it and 24 affected files passed with the patch (`video-imports` and
+  `video-channel-syncs` skip all their tests without HTTP imports). `up -d peertube` also recreated postgres and
+  postfix: they read the same `.env`,
+  edited after the 9.0 deploy (`PEERTUBE_TRUST_PROXY`), so their config hash had changed.
 
 ## Fork constraints
 
